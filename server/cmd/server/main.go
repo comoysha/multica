@@ -27,6 +27,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/maintenance"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/profiling"
+	"github.com/multica-ai/multica/server/internal/push"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/scheduler"
 	"github.com/multica-ai/multica/server/internal/selfhosttelemetry"
@@ -617,6 +618,17 @@ func main() {
 	registerNotificationListeners(bus, queries)
 	registerIssueUnreadListeners(bus, queries)
 
+	apnsSender, apnsErr := push.NewAPNSClientFromEnv()
+	if apnsErr != nil {
+		slog.Warn("apns: disabled due to invalid configuration", "error", apnsErr)
+	} else if !apnsSender.Enabled() {
+		slog.Info("apns: push notifications disabled (MULTICA_APNS_* not configured)")
+	} else {
+		slog.Info("apns: direct HTTP/2 push notifications enabled")
+	}
+	pushDispatcher := push.NewDispatcher(queries, apnsSender, slog.Default())
+	registerPushListeners(bus, pushDispatcher)
+
 	metricsConfig := obsmetrics.ConfigFromEnv()
 	var metricsServer *http.Server
 	var httpMetrics *obsmetrics.HTTPMetrics
@@ -783,6 +795,7 @@ func main() {
 	if h.TelegramOutbound != nil {
 		h.TelegramOutbound.Start(sweepCtx)
 	}
+	pushDispatcher.Start(sweepCtx)
 	// GitHub PR-card API snapshot pipeline (MUL-5265): worker pool + TTL sweeper.
 	// No-op when unconfigured (no App private key).
 	h.PRRefresh.Start(sweepCtx)
@@ -989,5 +1002,8 @@ func main() {
 			profilingShutdownCancel()
 		},
 	}.run()
+	if !pushDispatcher.WaitWithTimeout(5 * time.Second) {
+		slog.Warn("apns push workers did not exit within shutdown timeout")
+	}
 	slog.Info("server stopped")
 }

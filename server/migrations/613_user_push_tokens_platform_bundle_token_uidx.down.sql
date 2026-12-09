@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS uq_user_push_tokens_platform_bundle_token;
