@@ -2,6 +2,7 @@ import "../global.css";
 
 import { useEffect, useRef } from "react";
 import { AppState, type AppStateStatus } from "react-native";
+import * as Notifications from "expo-notifications";
 import { Stack, ThemeProvider, router } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -12,11 +13,19 @@ import { PortalHost } from "@rn-primitives/portal";
 import { api } from "@/data/api";
 import { maybeRenewSession } from "@/data/session-renewal";
 import { queryClient } from "@/data/query-client";
-import { useAuthStore } from "@/data/auth-store";
+import { setBeforeLogoutHandler, useAuthStore } from "@/data/auth-store";
 import { localAuthToken } from "@/data/local-auth";
+import { unregisterStoredPushToken } from "@/data/mutations/push-tokens";
 import { useWorkspaceStore } from "@/data/workspace-store";
 import { SessionActivityBoundary } from "@/components/auth/session-activity-boundary";
 import { LightboxProvider, prewarmHighlighter } from "@/lib/markdown";
+import {
+  configureForegroundNotificationHandler,
+  enqueueNotificationResponse,
+  subscribeToPushTokenUpdates,
+  syncPushNotificationRegistration,
+  usePushNavigationStore,
+} from "@/lib/push-notifications";
 import { NAV_THEME } from "@/lib/theme";
 import { useColorScheme } from "@/lib/use-color-scheme";
 import { MobileI18nProvider } from "@/lib/i18n";
@@ -26,6 +35,67 @@ import { MobileI18nProvider } from "@/lib/i18n";
 // init fails (engine unavailable) the highlighter falls back to plain
 // text; nothing here is allowed to throw.
 prewarmHighlighter();
+configureForegroundNotificationHandler();
+
+function PushNotificationsInitializer() {
+  const userId = useAuthStore((s) => s.user?.id ?? null);
+
+  useEffect(() => {
+    setBeforeLogoutHandler((authToken) => {
+      usePushNavigationStore.getState().clearPendingTarget();
+      return unregisterStoredPushToken({ authToken });
+    });
+
+    void Notifications.getLastNotificationResponseAsync()
+      .then((response) => {
+        if (!response) return;
+        enqueueNotificationResponse(response, {
+          currentUserId: useAuthStore.getState().user?.id ?? null,
+          currentWorkspaceSlug:
+            useWorkspaceStore.getState().currentWorkspaceSlug,
+        });
+        return Notifications.clearLastNotificationResponseAsync().catch(
+          () => undefined,
+        );
+      })
+      .catch(() => undefined);
+
+    const responseSub = Notifications.addNotificationResponseReceivedListener(
+      (response) => {
+        enqueueNotificationResponse(response, {
+          currentUserId: useAuthStore.getState().user?.id ?? null,
+          currentWorkspaceSlug:
+            useWorkspaceStore.getState().currentWorkspaceSlug,
+        });
+      },
+    );
+
+    return () => {
+      setBeforeLogoutHandler(null);
+      responseSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!userId) return;
+    void syncPushNotificationRegistration(userId);
+    const unsubToken = subscribeToPushTokenUpdates(userId);
+    const appStateSub = AppState.addEventListener(
+      "change",
+      (status: AppStateStatus) => {
+        if (status === "active") {
+          void syncPushNotificationRegistration(userId);
+        }
+      },
+    );
+    return () => {
+      unsubToken();
+      appStateSub.remove();
+    };
+  }, [userId]);
+
+  return null;
+}
 
 function AuthInitializer({ children }: { children: React.ReactNode }) {
   const initialize = useAuthStore((s) => s.initialize);
@@ -90,6 +160,7 @@ export default function RootLayout() {
             <QueryClientProvider client={queryClient}>
               <ThemeProvider value={NAV_THEME[colorScheme]}>
                 <AuthInitializer>
+                  <PushNotificationsInitializer />
                   <SessionActivityBoundary>
                     <LightboxProvider>
                       <StatusBar style={isDarkColorScheme ? "light" : "dark"} />

@@ -94,6 +94,7 @@ import { OfflineBanner } from "@/components/chat/offline-banner";
 import { RuntimeRequiredBanner } from "@/components/chat/runtime-required-banner";
 import { useChatSelectStore } from "@/data/chat-select-store";
 import { isAgentRuntimeBound } from "@/lib/is-agent-runtime-bound";
+import { registerActiveNotificationTarget } from "@/lib/push-notifications";
 
 export default function ChatTab() {
   const qc = useQueryClient();
@@ -146,7 +147,9 @@ export default function ChatTab() {
   const [hydratedWs, setHydratedWs] = useState<string | null>(null);
   if (wsId && hydratedWs !== wsId) {
     setHydratedWs(wsId);
-    if (sessions.length > 0) setActiveSessionId(sessions[0].id);
+    if (!selectRequest && sessions.length > 0) {
+      setActiveSessionId(sessions[0].id);
+    }
   }
   const { data: messages = [], isLoading: messagesLoading } = useQuery(
     chatMessagesOptions(activeSessionId),
@@ -273,6 +276,15 @@ export default function ChatTab() {
     if (!activeSession?.has_unread) return;
     markRead.mutate(activeSessionId);
   }, [isFocused, activeSessionId, activeSession?.has_unread, markRead]);
+
+  useEffect(() => {
+    if (!isFocused || !wsSlug || !activeSessionId) return;
+    return registerActiveNotificationTarget({
+      type: "chat",
+      workspaceSlug: wsSlug,
+      chatSessionId: activeSessionId,
+    });
+  }, [isFocused, wsSlug, activeSessionId]);
 
   // ── Mutations ──────────────────────────────────────────────────────────
   const createSession = useCreateChatSession();

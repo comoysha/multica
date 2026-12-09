@@ -18,7 +18,7 @@ import {
   Linking,
   View,
 } from "react-native";
-import { Stack, router, useLocalSearchParams } from "expo-router";
+import { Stack, router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Clipboard from "expo-clipboard";
 import type { Issue } from "@multica/core/types";
@@ -44,6 +44,7 @@ import { useCommentSelectStore } from "@/data/comment-select-store";
 import { useReplyTargetStore } from "@/data/stores/reply-target-store";
 import { useT } from "@/lib/i18n";
 import { ISSUE_IDENTIFIER } from "@/lib/markdown/issue-link";
+import { registerActiveNotificationTarget } from "@/lib/push-notifications";
 
 export default function IssueDetail() {
   // `highlight` + `h` come from inbox deep-link (apps/mobile/app/(app)/
@@ -90,6 +91,16 @@ export default function IssueDetail() {
       useViewedIssuesStore.getState().push(wsId, id);
     }
   }, [wsId, id]);
+
+  const isFocused = useIsFocused();
+  useEffect(() => {
+    if (!isFocused || !wsSlug || !id) return;
+    return registerActiveNotificationTarget({
+      type: "issue",
+      workspaceSlug: wsSlug,
+      issueId: id,
+    });
+  }, [isFocused, wsSlug, id]);
 
   // Screen-scoped composer state — clear on unmount so re-entering the
   // issue starts from a clean slate (no stale text-selection comment id,

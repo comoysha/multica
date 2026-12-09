@@ -112,6 +112,7 @@ import {
   EMPTY_NOTIFICATION_PREFERENCES,
   EMPTY_PIN_LIST,
   EMPTY_PROJECT,
+  EMPTY_PUSH_TOKEN_RESPONSE,
   EMPTY_RUNTIME_LIST,
   EMPTY_SEARCH_ISSUES_RESPONSE,
   EMPTY_SEARCH_PROJECTS_RESPONSE,
@@ -128,6 +129,7 @@ import {
   PinListSchema,
   PinnedItemSchema,
   ProjectSchema,
+  PushTokenResponseSchema,
   RuntimeListSchema,
   SearchIssuesResponseSchema,
   SearchProjectsResponseSchema,
@@ -152,6 +154,24 @@ if (!API_URL) {
     "EXPO_PUBLIC_API_URL is not set. Add it to the apps/mobile env file for " +
       "the variant you are running (see apps/mobile/README.md).",
   );
+}
+
+export type { PushTokenResponse } from "./schemas";
+import type { PushTokenResponse } from "./schemas";
+
+export type PushPlatform = "ios";
+export type PushEnvironment = "production" | "sandbox";
+
+export interface RegisterPushTokenRequest {
+  platform: PushPlatform;
+  token: string;
+  bundle_id: string;
+  environment: PushEnvironment;
+}
+
+export interface DeletePushTokenRequest {
+  token: string;
+  bundle_id?: string;
 }
 
 export interface LoginResponse {
@@ -219,11 +239,15 @@ class ApiClient {
 
   private async fetch<T>(
     path: string,
-    init: RequestInit & { signal?: AbortSignal } = {},
+    init: RequestInit & {
+      signal?: AbortSignal;
+      skipUnauthorizedHandler?: boolean;
+    } = {},
   ): Promise<T> {
     const rid = createRequestId();
     const start = Date.now();
     const method = init.method ?? "GET";
+    const { skipUnauthorizedHandler, ...requestInit } = init;
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -231,9 +255,9 @@ class ApiClient {
       "X-Client-OS": "ios",
       "X-Client-Version": "0.1.0",
       "X-Request-ID": rid,
-      ...((init.headers as Record<string, string>) ?? {}),
+      ...((requestInit.headers as Record<string, string>) ?? {}),
     };
-    if (this.token) {
+    if (!headers["Authorization"] && this.token) {
       headers["Authorization"] = `Bearer ${this.token}`;
     }
     // Backend middleware (server/internal/middleware/workspace.go) resolves
@@ -270,7 +294,7 @@ class ApiClient {
     let res: Response;
     try {
       res = await fetch(`${API_URL}${path}`, {
-        ...init,
+        ...requestInit,
         signal: controller.signal,
         headers,
       });
@@ -304,7 +328,7 @@ class ApiClient {
       // 401 sign-out hook: invoke once, let the platform layer (auth-store)
       // clear the token + navigate. Subsequent requests in flight will also
       // 401 and re-enter here, so the callback must be idempotent.
-      if (res.status === 401) {
+      if (res.status === 401 && !skipUnauthorizedHandler) {
         this.options.onUnauthorized?.();
       }
 
@@ -458,6 +482,33 @@ class ApiClient {
       { method: "PATCH", body: JSON.stringify(data) },
       { endpoint: "updateMe" },
     );
+  }
+
+  // --- Push notifications ---
+  async registerPushToken(
+    body: RegisterPushTokenRequest,
+  ): Promise<PushTokenResponse> {
+    return this.fetchValidatedWith(
+      "/api/me/push-tokens",
+      PushTokenResponseSchema,
+      EMPTY_PUSH_TOKEN_RESPONSE,
+      { method: "POST", body: JSON.stringify(body) },
+      { endpoint: "registerPushToken" },
+    );
+  }
+
+  async deletePushToken(
+    body: DeletePushTokenRequest,
+    opts?: { authToken?: string; skipUnauthorizedHandler?: boolean },
+  ): Promise<void> {
+    await this.fetch<void>("/api/me/push-tokens", {
+      method: "DELETE",
+      body: JSON.stringify(body),
+      headers: opts?.authToken
+        ? { Authorization: `Bearer ${opts.authToken}` }
+        : undefined,
+      skipUnauthorizedHandler: opts?.skipUnauthorizedHandler,
+    });
   }
 
   // --- Notification preferences ---

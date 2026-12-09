@@ -9,10 +9,24 @@ import type { ExpoConfig, ConfigContext } from "expo/config";
  *   - dev:staging  → APP_ENV=staging
  *   - dev:prod     → APP_ENV=production (rare; usually only for EAS build)
  */
+function resolveApsEnvironment(env: string): "development" | "production" {
+  const override = process.env.EXPO_APS_ENVIRONMENT?.trim();
+  if (override === "development" || override === "production") {
+    return override;
+  }
+  if (override) {
+    throw new Error(
+      `Invalid EXPO_APS_ENVIRONMENT=${JSON.stringify(override)}: expected "development" or "production".`,
+    );
+  }
+  return env === "development" ? "development" : "production";
+}
+
 export default ({ config }: ConfigContext): ExpoConfig => {
   const env = process.env.APP_ENV ?? "development";
   const isProd = env === "production";
   const isStaging = env === "staging";
+  const apsEnvironment = resolveApsEnvironment(env);
 
   return {
     ...config,
@@ -33,6 +47,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     // icon size from this single PNG.
     icon: "./assets/icon.png",
     ios: {
+      ...config.ios,
       // Expo keeps the top-level portrait policy for iPhone while adding all
       // iPad orientations required for multitasking when tablet support is on.
       supportsTablet: true,
@@ -64,12 +79,17 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         : isStaging
           ? (process.env.EXPO_BUNDLE_IDENTIFIER_STAGING ?? "ai.multica.mobile.staging")
           : (process.env.EXPO_BUNDLE_IDENTIFIER_DEV ?? "ai.multica.mobile.dev"),
+      entitlements: {
+        ...config.ios?.entitlements,
+        "aps-environment": apsEnvironment,
+      },
     },
     plugins: [
       "expo-router",
       "expo-image",
       "expo-localization",
       "expo-secure-store",
+      ["expo-notifications", { mode: apsEnvironment }],
       "@react-native-community/datetimepicker",
       "react-native-enriched-markdown",
       [
