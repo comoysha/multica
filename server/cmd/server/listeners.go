@@ -8,6 +8,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/handler"
+	"github.com/multica-ai/multica/server/internal/push"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -331,4 +332,101 @@ func registerListeners(bus *events.Bus, b realtime.Broadcaster) {
 		}
 		// Otherwise drop — no global broadcast for non-daemon events without a workspace.
 	})
+}
+
+// registerPushListeners asynchronously forwards inbox:new and direct-chat
+// chat:done events to the APNs dispatcher. Listeners only extract fields and
+// enqueue non-blockingly so APNs network I/O never stalls WebSocket fanout.
+func registerPushListeners(bus *events.Bus, dispatcher *push.Dispatcher) {
+	if dispatcher == nil || !dispatcher.Enabled() {
+		return
+	}
+
+	bus.Subscribe(protocol.EventInboxNew, func(e events.Event) {
+		payload, ok := e.Payload.(map[string]any)
+		if !ok {
+			return
+		}
+		item, ok := payload["item"].(map[string]any)
+		if !ok {
+			return
+		}
+		if recipientType := extractPushStringField(item, "recipient_type"); recipientType != "member" {
+			return
+		}
+		recipientID := extractPushStringField(item, "recipient_id")
+		workspaceID := extractPushStringField(item, "workspace_id")
+		if workspaceID == "" {
+			workspaceID = e.WorkspaceID
+		}
+		if recipientID == "" || workspaceID == "" {
+			return
+		}
+		dispatcher.Enqueue(push.Job{
+			Kind:        push.JobKindInboxNew,
+			UserID:      recipientID,
+			WorkspaceID: workspaceID,
+			InboxItemID: extractPushStringField(item, "id"),
+			IssueID:     extractPushStringField(item, "issue_id"),
+			Title:       extractPushStringField(item, "title"),
+			Body:        extractPushStringField(item, "body"),
+		})
+	})
+
+	bus.Subscribe(protocol.EventChatDone, func(e events.Event) {
+		if e.ChatSessionOwnerID == "" || e.WorkspaceID == "" {
+			return
+		}
+		chatSessionID, taskID, content, messageKind := extractChatDonePushFields(e.Payload)
+		if chatSessionID == "" {
+			chatSessionID = e.ChatSessionID
+		}
+		if taskID == "" {
+			taskID = e.TaskID
+		}
+		if chatSessionID == "" || content == "" || messageKind == protocol.ChatMessageKindNoResponse {
+			return
+		}
+		dispatcher.Enqueue(push.Job{
+			Kind:          push.JobKindChatDone,
+			UserID:        e.ChatSessionOwnerID,
+			WorkspaceID:   e.WorkspaceID,
+			ChatSessionID: chatSessionID,
+			TaskID:        taskID,
+			Body:          content,
+		})
+	})
+}
+
+func extractPushStringField(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch s := v.(type) {
+	case string:
+		return s
+	case *string:
+		if s != nil {
+			return *s
+		}
+	}
+	return ""
+}
+
+func extractChatDonePushFields(payload any) (chatSessionID, taskID, content, messageKind string) {
+	switch p := payload.(type) {
+	case protocol.ChatDonePayload:
+		return p.ChatSessionID, p.TaskID, p.Content, p.MessageKind
+	case *protocol.ChatDonePayload:
+		if p != nil {
+			return p.ChatSessionID, p.TaskID, p.Content, p.MessageKind
+		}
+	case map[string]any:
+		return extractPushStringField(p, "chat_session_id"),
+			extractPushStringField(p, "task_id"),
+			extractPushStringField(p, "content"),
+			extractPushStringField(p, "message_kind")
+	}
+	return "", "", "", ""
 }
