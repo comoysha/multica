@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import type { ComponentProps } from "react";
-import { Redirect, Stack, useLocalSearchParams } from "expo-router";
+import { Redirect, Stack, router, useLocalSearchParams } from "expo-router";
 import { useQuery } from "@tanstack/react-query";
 import { workspaceListOptions } from "@/data/queries/workspaces";
+import { useMarkInboxRead } from "@/data/mutations/inbox";
 import { useWorkspaceStore } from "@/data/workspace-store";
 import { RealtimeProvider } from "@/data/realtime/realtime-provider";
 import { useInboxRealtime } from "@/data/realtime/use-inbox-realtime";
@@ -16,7 +17,14 @@ import { useWorkspacePresencePrefetch } from "@/lib/use-workspace-presence-prefe
 import { ModalCloseButton } from "@/components/ui/modal-close-button";
 import { useNewIssueDraftResetOnWorkspaceChange } from "@/data/stores/new-issue-draft-store";
 import { useNewProjectDraftResetOnWorkspaceChange } from "@/data/stores/new-project-draft-store";
-import { useChatSessionPickerResetOnWorkspaceChange } from "@/data/stores/chat-session-picker-store";
+import {
+  useChatSessionPickerResetOnWorkspaceChange,
+  useChatSessionPickerStore,
+} from "@/data/stores/chat-session-picker-store";
+import {
+  buildNotificationNavigationAction,
+  usePushNavigationStore,
+} from "@/lib/push-notifications";
 import { useT } from "@/lib/i18n";
 
 /**
@@ -104,7 +112,17 @@ export default function WorkspaceLayout() {
   const { workspace: slug } = useLocalSearchParams<{ workspace: string }>();
   const { t } = useT("navigation");
   const { data: workspaces, isLoading } = useQuery(workspaceListOptions());
+  const wsId = useWorkspaceStore((s) => s.currentWorkspaceId);
+  const wsSlug = useWorkspaceStore((s) => s.currentWorkspaceSlug);
   const setCurrentWorkspace = useWorkspaceStore((s) => s.setCurrentWorkspace);
+  const pendingPushTarget = usePushNavigationStore((s) => s.pendingTarget);
+  const consumePendingTarget = usePushNavigationStore(
+    (s) => s.consumePendingTarget,
+  );
+  const clearPendingTarget = usePushNavigationStore(
+    (s) => s.clearPendingTarget,
+  );
+  const { mutate: markInboxRead } = useMarkInboxRead();
 
   const matched = workspaces?.find((w) => w.slug === slug);
 
@@ -120,6 +138,52 @@ export default function WorkspaceLayout() {
   useNewIssueDraftResetOnWorkspaceChange(matched?.id ?? null);
   useNewProjectDraftResetOnWorkspaceChange(matched?.id ?? null);
   useChatSessionPickerResetOnWorkspaceChange(matched?.id ?? null);
+
+  useEffect(() => {
+    if (!isLoading && !matched && pendingPushTarget?.workspaceSlug === slug) {
+      clearPendingTarget();
+    }
+  }, [isLoading, matched, pendingPushTarget, slug, clearPendingTarget]);
+
+  // Consume cold/warm-start push navigation once workspace membership and
+  // Zustand workspace state are hydrated (and after the workspace-change
+  // reset effects above have settled so chat_done selectRequest survives).
+  useEffect(() => {
+    if (!matched || !pendingPushTarget) return;
+    if (pendingPushTarget.workspaceSlug !== matched.slug) return;
+    if (wsId !== matched.id || wsSlug !== matched.slug) return;
+
+    const target = consumePendingTarget(matched.slug);
+    if (!target) return;
+
+    const action = buildNotificationNavigationAction(
+      target,
+      String(Date.now()),
+    );
+    if (action.kind !== "chat" && action.markInboxItemId) {
+      markInboxRead(action.markInboxItemId);
+    }
+    if (router.canDismiss()) {
+      router.dismissAll();
+    }
+    if (action.kind === "chat") {
+      useChatSessionPickerStore.getState().requestSelect(action.chatSessionId);
+      router.navigate(action.href);
+      return;
+    }
+    if (action.kind === "issue") {
+      router.push(action.href);
+      return;
+    }
+    router.navigate(action.href);
+  }, [
+    matched,
+    pendingPushTarget,
+    wsId,
+    wsSlug,
+    consumePendingTarget,
+    markInboxRead,
+  ]);
 
   // Wait for the workspaces list before deciding membership — otherwise a
   // valid deep link would briefly redirect away on cold start.

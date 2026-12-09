@@ -24,8 +24,8 @@ export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 # 安装页与桌面上用来区分的固定值。测试包用专门的 staging bundle id，才能和正式版并排装。
 SLOT_PREFIX="multica"
 APP_NAME="Multica"
-# 上游的 ai.multica.* 属于 Multica 官方的苹果团队，本机团队签不了，换成自己名下的 id。
-TEST_BUNDLE_ID="cn.comosha.multica.staging"
+# 上游的 ai.multica.* 属于 Multica 官方的苹果团队，本机团队（CYVBAW2826）签不了，换成名下已启用 Push Notifications 的 id。
+TEST_BUNDLE_ID="com.xiayue.multica.staging"
 TEST_DISPLAY_NAME="Multica·分支"
 # 发测试包用的应用变体：staging 的 bundle id / 图标与正式版区分开，又不碰生产配置。
 APP_VARIANT="staging"
@@ -269,7 +269,10 @@ mode_publish() {
 
   # EXPO_PUBLIC_* 在打 JS bundle 时（xcodebuild 的 Bundle 阶段起 Metro）内联进包，
   # 从本脚本的环境继承；显式置空 WEB_URL，免得打包时加载的 .env.production 把
-  # 菜单里的「复制链接」指向线上。
+  # 菜单里的「复制链接」指向线上。同步导出 APP_ENV 与 EXPO_BUNDLE_IDENTIFIER_STAGING，
+  # 确保内嵌 appConfig 与签名产物使用同一 bundle_id 与 aps-environment。
+  export APP_ENV="${APP_VARIANT}"
+  export EXPO_BUNDLE_IDENTIFIER_STAGING="${TEST_BUNDLE_ID}"
   export EXPO_PUBLIC_API_URL="${SERVER_URL}"
   export EXPO_PUBLIC_WEB_URL=""
 

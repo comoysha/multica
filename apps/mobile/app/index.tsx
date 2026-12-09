@@ -5,6 +5,7 @@ import { Text } from "@/components/ui/text";
 import { useAuthStore } from "@/data/auth-store";
 import { localAuthToken } from "@/data/local-auth";
 import { useWorkspaceStore } from "@/data/workspace-store";
+import { usePushNavigationStore } from "@/lib/push-notifications";
 import { useT } from "@/lib/i18n";
 
 /**
@@ -20,6 +21,7 @@ export default function Index() {
   const isLoading = useAuthStore((s) => s.isLoading);
   const initialize = useAuthStore((s) => s.initialize);
   const slug = useWorkspaceStore((s) => s.currentWorkspaceSlug);
+  const pendingPushTarget = usePushNavigationStore((s) => s.pendingTarget);
   const { t } = useT("auth");
 
   if (isLoading) {
@@ -40,6 +42,9 @@ export default function Index() {
         </Button>
       </View>
     );
+  }
+  if (pendingPushTarget) {
+    return <Redirect href={`/${pendingPushTarget.workspaceSlug}/inbox`} />;
   }
   if (!slug) return <Redirect href="/select-workspace" />;
   return <Redirect href={`/${slug}/inbox`} />;

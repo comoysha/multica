@@ -17,6 +17,21 @@ import { invalidateSessionEpoch } from "./session-epoch";
 import { useWorkspaceStore } from "./workspace-store";
 import { localAuthToken } from "./local-auth";
 
+type BeforeLogoutHandler = (authToken: string | null) => void | Promise<void>;
+
+let beforeLogoutHandler: BeforeLogoutHandler | null = null;
+
+/**
+ * Register a platform cleanup hook invoked at the start of logout (both
+ * manual sign-out and 401 auto-logout), while the outgoing bearer token is
+ * still readable for best-effort server cleanup such as push-token removal.
+ */
+export function setBeforeLogoutHandler(
+  handler: BeforeLogoutHandler | null,
+): void {
+  beforeLogoutHandler = handler;
+}
+
 interface AuthState {
   user: User | null;
   isLoading: boolean;
@@ -89,6 +104,16 @@ export const useAuthStore = create<AuthState>((set) => ({
     // below is async, so until it lands a concurrent read still returns the
     // token being removed — the epoch is what makes this instant.
     invalidateSessionEpoch();
+    const outgoingToken = api.getToken();
+    if (beforeLogoutHandler) {
+      try {
+        void Promise.resolve(beforeLogoutHandler(outgoingToken)).catch(
+          () => undefined,
+        );
+      } catch {
+        // Best-effort hook must never block sign-out.
+      }
+    }
     await clearToken();
     api.setToken(null);
     set({ user: null });

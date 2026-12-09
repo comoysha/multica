@@ -794,5 +794,42 @@ export const EMPTY_ISSUE_FALLBACK: import("@multica/core/types").Issue = {
   updated_at: "",
 };
 
+// Push token registration response (POST /api/me/push-tokens).
+export interface PushTokenResponse {
+  id: string;
+  user_id: string;
+  platform: string;
+  token: string;
+  bundle_id: string;
+  environment: string;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+}
+
+export const PushTokenResponseSchema: z.ZodType<PushTokenResponse> = z.object({
+  id: z.string().default(""),
+  user_id: z.string().default(""),
+  platform: z.string().default("ios"),
+  token: z.string().default(""),
+  bundle_id: z.string().default(""),
+  environment: z.string().default("production"),
+  created_at: z.string().default(""),
+  updated_at: z.string().default(""),
+  last_used_at: z.string().nullable().default(null),
+}).loose();
+
+export const EMPTY_PUSH_TOKEN_RESPONSE: PushTokenResponse = {
+  id: "",
+  user_id: "",
+  platform: "ios",
+  token: "",
+  bundle_id: "",
+  environment: "production",
+  created_at: "",
+  updated_at: "",
+  last_used_at: null,
+};
+
 // Helpers re-exported for ergonomic single-import at the call site.
 export type { Label, Project, ProjectResource };

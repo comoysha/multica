@@ -49,17 +49,55 @@ describe("iOS scene lifecycle configuration", () => {
 
   it.each([
     ["development", "com.example.multica.dev"],
-    ["staging", "com.example.multica.staging"],
-    ["production", "com.example.multica"],
+    ["staging", "com.xiayue.multica.staging"],
+    ["production", "com.xiayue.multica"],
   ])("preserves signing overrides for %s", (env, bundleIdentifier) => {
     vi.stubEnv("APP_ENV", env);
     vi.stubEnv("EXPO_BUNDLE_IDENTIFIER_DEV", "com.example.multica.dev");
-    vi.stubEnv("EXPO_BUNDLE_IDENTIFIER_STAGING", "com.example.multica.staging");
-    vi.stubEnv("EXPO_BUNDLE_IDENTIFIER_PROD", "com.example.multica");
-    vi.stubEnv("EXPO_APPLE_TEAM_ID", "ABCDE12345");
+    vi.stubEnv("EXPO_BUNDLE_IDENTIFIER_STAGING", "com.xiayue.multica.staging");
+    vi.stubEnv("EXPO_BUNDLE_IDENTIFIER_PROD", "com.xiayue.multica");
+    vi.stubEnv("EXPO_APPLE_TEAM_ID", "CYVBAW2826");
 
     const config = createConfig({ config: {} } as ConfigContext);
-    expect(config.ios).toMatchObject({ bundleIdentifier, appleTeamId: "ABCDE12345" });
+    expect(config.ios).toMatchObject({ bundleIdentifier, appleTeamId: "CYVBAW2826" });
     expect(config.scheme).toBe("multica");
+  });
+
+  it.each([
+    [undefined, "development"],
+    ["development", "development"],
+    ["staging", "production"],
+    ["production", "production"],
+  ])("configures aps-environment and expo-notifications for APP_ENV=%s", (env, expectedAps) => {
+    vi.stubEnv("APP_ENV", env);
+    vi.stubEnv("EXPO_APS_ENVIRONMENT", undefined);
+
+    const config = createConfig({ config: {} } as ConfigContext);
+    expect(config.ios?.entitlements).toEqual({ "aps-environment": expectedAps });
+    expect(config.plugins).toContainEqual([
+      "expo-notifications",
+      { mode: expectedAps },
+    ]);
+  });
+
+  it("allows EXPO_APS_ENVIRONMENT to explicitly override aps-environment", () => {
+    vi.stubEnv("APP_ENV", "staging");
+    vi.stubEnv("EXPO_APS_ENVIRONMENT", "development");
+
+    const config = createConfig({ config: {} } as ConfigContext);
+    expect(config.ios?.entitlements).toEqual({ "aps-environment": "development" });
+    expect(config.plugins).toContainEqual([
+      "expo-notifications",
+      { mode: "development" },
+    ]);
+  });
+
+  it("rejects invalid EXPO_APS_ENVIRONMENT values", () => {
+    vi.stubEnv("APP_ENV", "staging");
+    vi.stubEnv("EXPO_APS_ENVIRONMENT", "sandbox");
+
+    expect(() => createConfig({ config: {} } as ConfigContext)).toThrow(
+      /EXPO_APS_ENVIRONMENT/,
+    );
   });
 });
