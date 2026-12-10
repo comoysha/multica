@@ -508,7 +508,29 @@ func notifyDirect(
 	if recipientID == e.ActorID {
 		return
 	}
+	notifyRecipient(ctx, queries, bus, recipientType, recipientID, workspaceID, e,
+		issueID, issueStatus, notifType, severity, title, body, details)
+}
 
+// notifyRecipient creates an inbox item for a specific recipient, checking
+// mute preferences and publishing inbox:new on success. Callers that enforce
+// self-suppression should use notifyDirect.
+func notifyRecipient(
+	ctx context.Context,
+	queries *db.Queries,
+	bus *events.Bus,
+	recipientType string,
+	recipientID string,
+	workspaceID string,
+	e events.Event,
+	issueID string,
+	issueStatus string,
+	notifType string,
+	severity string,
+	title string,
+	body string,
+	details []byte,
+) {
 	// Check notification preferences for member recipients.
 	if recipientType == "member" {
 		prefs := loadUserPrefs(ctx, queries, workspaceID, []string{recipientID})
@@ -957,6 +979,12 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 			nil, "new_comment", "info",
 			issueTitle, commentContent,
 			commentDetails)
+
+		if notifySelf, _ := payload["notify_self"].(bool); notifySelf && e.ActorType == "member" && e.ActorID != "" {
+			notifyRecipient(ctx, queries, bus, "member", e.ActorID, e.WorkspaceID, e,
+				issueID, issueStatus, "new_comment", "info",
+				issueTitle, commentContent, commentDetails)
+		}
 
 		// Notify @mentions in comment content.
 		mentions := parseMentions(commentContent)

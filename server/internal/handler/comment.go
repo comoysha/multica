@@ -1452,6 +1452,9 @@ type CreateCommentRequest struct {
 	// Steer adds the comment to the current running turn of every recipient
 	// that has no turn in SteerTaskIDs, with the same fallback.
 	Steer bool `json:"steer"`
+	// NotifySelf opts the authoring member into receiving a new_comment inbox
+	// item (and downstream push notification) for their own comment.
+	NotifySelf bool `json:"notify_self,omitempty"`
 }
 
 type CommentTriggerPreviewRequest struct {
@@ -1933,6 +1936,7 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		"issue_assignee_id":   uuidToPtr(issue.AssigneeID),
 		"issue_status":        issue.Status,
 		"issue_revision":      created.IssueRevision,
+		"notify_self":         req.NotifySelf,
 	})
 
 	// A reply in a resolved thread re-opens it. Done after CreateComment commits
