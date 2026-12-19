@@ -175,22 +175,48 @@ func TestPushListeners_InboxAndChatDoneWithMuteAndChannelFilter(t *testing.T) {
 	bus := events.New()
 	registerPushListeners(bus, dispatcher)
 
-	// Seed one unread inbox item so badge count > 0.
+	// Seed an issue and one unread inbox item so badge count > 0 and title has prefix.
+	issueID := createTestIssue(t, testWorkspaceID, recipientID)
+	t.Cleanup(func() {
+		cleanupInboxForIssue(t, issueID)
+		cleanupTestIssue(t, issueID)
+	})
+	var issueNumber int32
+	if err := testPool.QueryRow(ctx, `UPDATE issue SET title = '界面文字支持动态字体' WHERE id = $1 RETURNING number`, issueID).Scan(&issueNumber); err != nil {
+		t.Fatalf("update test issue title: %v", err)
+	}
+	var wsPrefix string
+	if err := testPool.QueryRow(ctx, `SELECT issue_prefix FROM workspace WHERE id = $1`, testWorkspaceID).Scan(&wsPrefix); err != nil {
+		t.Fatalf("select workspace issue_prefix: %v", err)
+	}
+	wantTitle := fmt.Sprintf("%s-%d 界面文字支持动态字体", wsPrefix, issueNumber)
+
+	// Seed a non-system comment for label-question & blocked summaries.
+	commentUUID := dbid.NewV7()
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO comment (id, issue_id, workspace_id, author_type, author_id, content, type)
+		VALUES ($1, $2, $3, 'agent', $4, '**请确认方案**：选 A 还是 B？', 'comment')
+	`, commentUUID, issueID, testWorkspaceID, recipientID); err != nil {
+		t.Fatalf("insert test comment: %v", err)
+	}
+	commentID := util.UUIDToString(commentUUID)
+
 	inboxItem, err := queries.CreateInboxItem(ctx, db.CreateInboxItemParams{
 		WorkspaceID:   wsUUID,
 		RecipientType: "member",
 		RecipientID:   recipientUUID,
 		Type:          "mentioned",
 		Severity:      "info",
+		IssueID:       util.MustParseUUID(issueID),
 		Title:         "Alice mentioned you",
 		Body:          pgtype.Text{String: "Please check this issue", Valid: true},
-		Details:       []byte("{}"),
+		Details:       []byte(fmt.Sprintf(`{"comment_id":"%s"}`, commentID)),
 	})
 	if err != nil {
 		t.Fatalf("CreateInboxItem: %v", err)
 	}
 
-	// 1. Publish inbox:new when unmuted -> hits both tokens, deletes staleToken (410), delivers to liveToken.
+	// 1. Publish allowlisted mentioned inbox:new -> hits both tokens, deletes staleToken (410), delivers to liveToken.
 	bus.Publish(events.Event{
 		Type:        protocol.EventInboxNew,
 		WorkspaceID: testWorkspaceID,
@@ -200,9 +226,11 @@ func TestPushListeners_InboxAndChatDoneWithMuteAndChannelFilter(t *testing.T) {
 				"workspace_id":   testWorkspaceID,
 				"recipient_type": "member",
 				"recipient_id":   recipientID,
-				"issue_id":       util.UUIDToPtr(pgtype.UUID{}),
+				"type":           "mentioned",
+				"issue_id":       issueID,
 				"title":          "Alice mentioned you",
 				"body":           util.TextToPtr(pgtype.Text{String: "Please check this issue", Valid: true}),
+				"details":        json.RawMessage(fmt.Sprintf(`{"comment_id":"%s"}`, commentID)),
 			},
 		},
 	})
@@ -227,8 +255,20 @@ func TestPushListeners_InboxAndChatDoneWithMuteAndChannelFilter(t *testing.T) {
 		t.Fatalf("unexpected APNs target: path=%q topic=%q", inboxReq.path, inboxReq.topic)
 	}
 	if inboxReq.payload["type"] != "inbox" || inboxReq.payload["workspace_slug"] != integrationTestWorkspaceSlug ||
-		inboxReq.payload["inbox_item_id"] != util.UUIDToString(inboxItem.ID) {
+		inboxReq.payload["inbox_item_id"] != util.UUIDToString(inboxItem.ID) ||
+		inboxReq.payload["issue_id"] != issueID || inboxReq.payload["comment_id"] != commentID {
 		t.Fatalf("unexpected inbox APNs payload: %+v", inboxReq.payload)
+	}
+	bodyDict, ok := inboxReq.payload["body"].(map[string]any)
+	if !ok || bodyDict["type"] != "inbox" || bodyDict["issue_id"] != issueID || bodyDict["comment_id"] != commentID {
+		t.Fatalf("missing expo body dict in APNs payload: %+v", inboxReq.payload)
+	}
+	apsAlert := inboxReq.payload["aps"].(map[string]any)["alert"].(map[string]any)
+	if apsAlert["title"] != wantTitle {
+		t.Fatalf("alert.title = %q, want %q", apsAlert["title"], wantTitle)
+	}
+	if apsAlert["body"] != "提到了你：Please check this issue" {
+		t.Fatalf("alert.body = %q, want mentioned Chinese summary", apsAlert["body"])
 	}
 
 	// Wait briefly for DeleteUserPushTokenByToken to settle after 410.
@@ -248,119 +288,120 @@ func TestPushListeners_InboxAndChatDoneWithMuteAndChannelFilter(t *testing.T) {
 		t.Fatalf("expected stale token deleted leaving only liveToken, got %+v", toks)
 	}
 
-	// 2. Create real chat session + direct task vs channel-ingested task.
-	var agentID, runtimeID string
-	err = testPool.QueryRow(ctx, `
-		INSERT INTO agent_runtime (workspace_id, owner_id, name, runtime_mode, provider, device_info, status)
-		VALUES ($1, $2, 'PushTestRuntime', 'local', 'claude', 'test-mac', 'online')
-		RETURNING id
-	`, testWorkspaceID, recipientID).Scan(&runtimeID)
-	if err != nil {
-		t.Fatalf("insert runtime: %v", err)
-	}
-	err = testPool.QueryRow(ctx, `
-		INSERT INTO agent (workspace_id, owner_id, name, runtime_mode, runtime_id, visibility)
-		VALUES ($1, $2, 'PushTestAgent', 'local', $3, 'workspace')
-		RETURNING id
-	`, testWorkspaceID, recipientID, runtimeID).Scan(&agentID)
-	if err != nil {
-		t.Fatalf("insert agent: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM chat_message WHERE chat_session_id IN (SELECT id FROM chat_session WHERE workspace_id = $1 AND creator_id = $2)`, testWorkspaceID, recipientID)
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE agent_id = $1`, agentID)
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM chat_session WHERE workspace_id = $1 AND creator_id = $2`, testWorkspaceID, recipientID)
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent WHERE id = $1`, agentID)
-		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_runtime WHERE id = $1`, runtimeID)
-	})
-
-	session, err := queries.CreateChatSession(ctx, db.CreateChatSessionParams{
-		WorkspaceID: wsUUID,
-		AgentID:     util.MustParseUUID(agentID),
-		CreatorID:   recipientUUID,
-		Title:       "Direct Chat",
-	})
-	if err != nil {
-		t.Fatalf("CreateChatSession: %v", err)
-	}
-	sessionID := util.UUIDToString(session.ID)
-
-	directTaskID := dbid.NewV7()
-	if _, err := testPool.Exec(ctx, `
-		INSERT INTO agent_task_queue (id, agent_id, runtime_id, chat_session_id, chat_input_task_id, status)
-		VALUES ($1, $2, $3, $4, $1, 'completed')
-	`, directTaskID, agentID, runtimeID, session.ID); err != nil {
-		t.Fatalf("insert direct task: %v", err)
-	}
-	if _, err := testPool.Exec(ctx, `
-		INSERT INTO chat_message (id, chat_session_id, role, content, task_id, channel_ingested)
-		VALUES ($1, $2, 'user', 'hi', $3, false)
-	`, dbid.NewV7(), session.ID, directTaskID); err != nil {
-		t.Fatalf("insert direct user message: %v", err)
-	}
-
-	channelTaskID := dbid.NewV7()
-	if _, err := testPool.Exec(ctx, `
-		INSERT INTO agent_task_queue (id, agent_id, runtime_id, chat_session_id, chat_input_task_id, status)
-		VALUES ($1, $2, $3, $4, $1, 'completed')
-	`, channelTaskID, agentID, runtimeID, session.ID); err != nil {
-		t.Fatalf("insert channel task: %v", err)
-	}
-	if _, err := testPool.Exec(ctx, `
-		INSERT INTO chat_message (id, chat_session_id, role, content, task_id, channel_ingested)
-		VALUES ($1, $2, 'user', 'from slack', $3, true)
-	`, dbid.NewV7(), session.ID, channelTaskID); err != nil {
-		t.Fatalf("insert channel user message: %v", err)
-	}
-
-	// Channel-ingested chat:done must NOT trigger APNs.
+	// 2. Noise events (chat:done, routine status_changed, plain new_comment, non-matching label) must NOT trigger APNs.
 	bus.Publish(events.Event{
 		Type:               protocol.EventChatDone,
 		WorkspaceID:        testWorkspaceID,
-		ChatSessionID:      sessionID,
+		ChatSessionID:      "33333333-3333-3333-3333-333333333333",
 		ChatSessionOwnerID: recipientID,
-		TaskID:             util.UUIDToString(channelTaskID),
+		TaskID:             "44444444-4444-4444-4444-444444444444",
 		Payload: protocol.ChatDonePayload{
-			ChatSessionID: sessionID,
-			TaskID:        util.UUIDToString(channelTaskID),
-			Content:       "Slack reply",
+			ChatSessionID: "33333333-3333-3333-3333-333333333333",
+			TaskID:        "44444444-4444-4444-4444-444444444444",
+			Content:       "Should be suppressed",
+		},
+	})
+	bus.Publish(events.Event{
+		Type:        protocol.EventInboxNew,
+		WorkspaceID: testWorkspaceID,
+		Payload: map[string]any{
+			"item": map[string]any{
+				"id":             util.UUIDToString(inboxItem.ID),
+				"workspace_id":   testWorkspaceID,
+				"recipient_type": "member",
+				"recipient_id":   recipientID,
+				"type":           "status_changed",
+				"issue_id":       issueID,
+				"details":        json.RawMessage(`{"from":"todo","to":"in_progress"}`),
+			},
+		},
+	})
+	bus.Publish(events.Event{
+		Type:        protocol.EventInboxNew,
+		WorkspaceID: testWorkspaceID,
+		Payload: map[string]any{
+			"item": map[string]any{
+				"id":             util.UUIDToString(inboxItem.ID),
+				"workspace_id":   testWorkspaceID,
+				"recipient_type": "member",
+				"recipient_id":   recipientID,
+				"type":           "new_comment",
+				"issue_id":       issueID,
+				"body":           "normal comment",
+			},
+		},
+	})
+	bus.Publish(events.Event{
+		Type:        protocol.EventIssueLabelsChanged,
+		WorkspaceID: testWorkspaceID,
+		ActorType:   "member",
+		ActorID:     recipientID,
+		Payload: map[string]any{
+			"issue_id":         issueID,
+			"added_label_name": "bug",
 		},
 	})
 
-	// Direct human chat:done MUST trigger APNs.
+	select {
+	case <-notifyCh:
+		t.Fatal("received unexpected APNs notification for filtered noise event")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// 3. Adding "等我回答" label (even by the recipient's own account) MUST trigger APNs with latest comment summary + comment_id.
 	bus.Publish(events.Event{
-		Type:               protocol.EventChatDone,
-		WorkspaceID:        testWorkspaceID,
-		ChatSessionID:      sessionID,
-		ChatSessionOwnerID: recipientID,
-		TaskID:             util.UUIDToString(directTaskID),
-		Payload: protocol.ChatDonePayload{
-			ChatSessionID: sessionID,
-			TaskID:        util.UUIDToString(directTaskID),
-			Content:       "Your direct answer is ready.",
+		Type:        protocol.EventIssueLabelsChanged,
+		WorkspaceID: testWorkspaceID,
+		ActorType:   "member",
+		ActorID:     recipientID,
+		Payload: map[string]any{
+			"issue_id":         issueID,
+			"added_label_name": "等我回答",
 		},
 	})
 
 	select {
 	case <-notifyCh:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for chat:done APNs delivery")
+		t.Fatal("timed out waiting for 等我回答 APNs delivery")
 	}
 
 	mu.Lock()
 	if len(captured) != 2 {
 		mu.Unlock()
-		t.Fatalf("captured = %d, want 2 (expected channel turn skipped)", len(captured))
+		t.Fatalf("captured = %d, want 2", len(captured))
 	}
-	chatReq := captured[1]
+	labelReq := captured[1]
 	mu.Unlock()
 
-	if chatReq.payload["type"] != "chat_done" || chatReq.payload["workspace_slug"] != integrationTestWorkspaceSlug ||
-		chatReq.payload["chat_session_id"] != sessionID || chatReq.payload["task_id"] != util.UUIDToString(directTaskID) {
-		t.Fatalf("unexpected chat:done APNs payload: %+v", chatReq.payload)
+	if labelReq.payload["type"] != "inbox" || labelReq.payload["issue_id"] != issueID || labelReq.payload["comment_id"] != commentID {
+		t.Fatalf("unexpected label question payload: %+v", labelReq.payload)
+	}
+	labelAlert := labelReq.payload["aps"].(map[string]any)["alert"].(map[string]any)
+	if labelAlert["title"] != wantTitle {
+		t.Fatalf("label alert.title = %q, want %q", labelAlert["title"], wantTitle)
+	}
+	if labelAlert["body"] != "有问题等你回答：请确认方案：选 A 还是 B？" {
+		t.Fatalf("label alert.body = %q, unexpected", labelAlert["body"])
 	}
 
-	// 3. Mute system_notifications -> neither inbox:new nor chat:done sends APNs.
+	// 4. Verify projectOutbound strips internal-only push keys before WS broadcast.
+	projectedInbox := projectOutbound(protocol.EventInboxNew, map[string]any{
+		"item":                 map[string]any{"id": "1"},
+		"push_action_required": true,
+	}).(map[string]any)
+	if _, exists := projectedInbox["push_action_required"]; exists {
+		t.Fatalf("expected push_action_required stripped from outbound inbox:new")
+	}
+	projectedLabel := projectOutbound(protocol.EventIssueLabelsChanged, map[string]any{
+		"issue_id":         issueID,
+		"added_label_name": "等我回答",
+	}).(map[string]any)
+	if _, exists := projectedLabel["added_label_name"]; exists {
+		t.Fatalf("expected added_label_name stripped from outbound issue_labels:changed")
+	}
+
+	// 5. Mute system_notifications -> allowlisted events (including 等我回答) send 0 APNs.
 	if _, err := queries.UpsertNotificationPreference(ctx, db.UpsertNotificationPreferenceParams{
 		WorkspaceID: wsUUID,
 		UserID:      recipientUUID,
@@ -378,20 +419,20 @@ func TestPushListeners_InboxAndChatDoneWithMuteAndChannelFilter(t *testing.T) {
 				"workspace_id":   testWorkspaceID,
 				"recipient_type": "member",
 				"recipient_id":   recipientID,
+				"type":           "mentioned",
+				"issue_id":       issueID,
 				"title":          "Should be muted",
 			},
 		},
 	})
 	bus.Publish(events.Event{
-		Type:               protocol.EventChatDone,
-		WorkspaceID:        testWorkspaceID,
-		ChatSessionID:      sessionID,
-		ChatSessionOwnerID: recipientID,
-		TaskID:             util.UUIDToString(directTaskID),
-		Payload: protocol.ChatDonePayload{
-			ChatSessionID: sessionID,
-			TaskID:        util.UUIDToString(directTaskID),
-			Content:       "Muted chat reply",
+		Type:        protocol.EventIssueLabelsChanged,
+		WorkspaceID: testWorkspaceID,
+		ActorType:   "member",
+		ActorID:     recipientID,
+		Payload: map[string]any{
+			"issue_id":         issueID,
+			"added_label_name": "等我回答",
 		},
 	})
 

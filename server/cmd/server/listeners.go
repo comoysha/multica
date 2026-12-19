@@ -40,7 +40,9 @@ var internalOnlyPayloadKeys = map[string][]string{
 	// task:failed error text is consumed synchronously by channel outbounds.
 	// It may contain provider/runtime detail that belongs in the originating
 	// chat transcript, not in the workspace-wide realtime fanout.
-	protocol.EventTaskFailed: {"error"},
+	protocol.EventTaskFailed:         {"error"},
+	protocol.EventInboxNew:           {"push_action_required"},
+	protocol.EventIssueLabelsChanged: {"added_label_name"},
 }
 
 // projectOutbound returns payload with the event type's internal-only keys
@@ -334,9 +336,10 @@ func registerListeners(bus *events.Bus, b realtime.Broadcaster) {
 	})
 }
 
-// registerPushListeners asynchronously forwards inbox:new and direct-chat
-// chat:done events to the APNs dispatcher. Listeners only extract fields and
-// enqueue non-blockingly so APNs network I/O never stalls WebSocket fanout.
+// registerPushListeners asynchronously forwards actionable inbox:new events
+// and "等我回答" label attachments to the APNs dispatcher. Listeners only
+// extract fields and enqueue non-blockingly so APNs network I/O never stalls
+// WebSocket fanout.
 func registerPushListeners(bus *events.Bus, dispatcher *push.Dispatcher) {
 	if dispatcher == nil || !dispatcher.Enabled() {
 		return
@@ -362,40 +365,106 @@ func registerPushListeners(bus *events.Bus, dispatcher *push.Dispatcher) {
 		if recipientID == "" || workspaceID == "" {
 			return
 		}
+
+		notifType := extractPushStringField(item, "type")
+		actorType := extractPushStringField(item, "actor_type")
+		if actorType == "" {
+			actorType = e.ActorType
+		}
+		issueID := extractPushStringField(item, "issue_id")
+		details := extractPushDetailsMap(item)
+		statusTo := extractPushStringField(details, "to")
+		commentID := extractPushStringField(details, "comment_id")
+		pushActionRequired, _ := payload["push_action_required"].(bool)
+
+		switch notifType {
+		case "status_changed":
+			if statusTo != "in_review" && statusTo != "blocked" {
+				return
+			}
+		case "mentioned", "task_failed":
+		case "new_comment":
+			if !pushActionRequired {
+				return
+			}
+		case "issue_assigned":
+			if actorType != "agent" || issueID == "" {
+				return
+			}
+		default:
+			return
+		}
+
 		dispatcher.Enqueue(push.Job{
-			Kind:        push.JobKindInboxNew,
-			UserID:      recipientID,
-			WorkspaceID: workspaceID,
-			InboxItemID: extractPushStringField(item, "id"),
-			IssueID:     extractPushStringField(item, "issue_id"),
-			Title:       extractPushStringField(item, "title"),
-			Body:        extractPushStringField(item, "body"),
+			Kind:               push.JobKindInboxNew,
+			UserID:             recipientID,
+			WorkspaceID:        workspaceID,
+			InboxItemID:        extractPushStringField(item, "id"),
+			IssueID:            issueID,
+			Title:              extractPushStringField(item, "title"),
+			Body:               extractPushStringField(item, "body"),
+			NotifType:          notifType,
+			ActorType:          actorType,
+			StatusTo:           statusTo,
+			CommentID:          commentID,
+			PushActionRequired: pushActionRequired,
 		})
 	})
 
-	bus.Subscribe(protocol.EventChatDone, func(e events.Event) {
-		if e.ChatSessionOwnerID == "" || e.WorkspaceID == "" {
+	bus.Subscribe(protocol.EventIssueLabelsChanged, func(e events.Event) {
+		payload, ok := e.Payload.(map[string]any)
+		if !ok {
 			return
 		}
-		chatSessionID, taskID, content, messageKind := extractChatDonePushFields(e.Payload)
-		if chatSessionID == "" {
-			chatSessionID = e.ChatSessionID
+		if extractPushStringField(payload, "added_label_name") != "等我回答" {
+			return
 		}
-		if taskID == "" {
-			taskID = e.TaskID
-		}
-		if chatSessionID == "" || content == "" || messageKind == protocol.ChatMessageKindNoResponse {
+		issueID := extractPushStringField(payload, "issue_id")
+		if issueID == "" || e.WorkspaceID == "" {
 			return
 		}
 		dispatcher.Enqueue(push.Job{
-			Kind:          push.JobKindChatDone,
-			UserID:        e.ChatSessionOwnerID,
-			WorkspaceID:   e.WorkspaceID,
-			ChatSessionID: chatSessionID,
-			TaskID:        taskID,
-			Body:          content,
+			Kind:        push.JobKindLabelQuestion,
+			WorkspaceID: e.WorkspaceID,
+			IssueID:     issueID,
 		})
 	})
+}
+
+func extractPushDetailsMap(item map[string]any) map[string]any {
+	v, ok := item["details"]
+	if !ok || v == nil {
+		return nil
+	}
+	switch d := v.(type) {
+	case map[string]any:
+		return d
+	case json.RawMessage:
+		if len(d) == 0 {
+			return nil
+		}
+		var out map[string]any
+		if err := json.Unmarshal(d, &out); err == nil {
+			return out
+		}
+	case []byte:
+		if len(d) == 0 {
+			return nil
+		}
+		var out map[string]any
+		if err := json.Unmarshal(d, &out); err == nil {
+			return out
+		}
+	case string:
+		if d == "" {
+			return nil
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(d), &out); err == nil {
+			return out
+		}
+	}
+	return nil
 }
 
 func extractPushStringField(m map[string]any, key string) string {
@@ -412,21 +481,4 @@ func extractPushStringField(m map[string]any, key string) string {
 		}
 	}
 	return ""
-}
-
-func extractChatDonePushFields(payload any) (chatSessionID, taskID, content, messageKind string) {
-	switch p := payload.(type) {
-	case protocol.ChatDonePayload:
-		return p.ChatSessionID, p.TaskID, p.Content, p.MessageKind
-	case *protocol.ChatDonePayload:
-		if p != nil {
-			return p.ChatSessionID, p.TaskID, p.Content, p.MessageKind
-		}
-	case map[string]any:
-		return extractPushStringField(p, "chat_session_id"),
-			extractPushStringField(p, "task_id"),
-			extractPushStringField(p, "content"),
-			extractPushStringField(p, "message_kind")
-	}
-	return "", "", "", ""
 }

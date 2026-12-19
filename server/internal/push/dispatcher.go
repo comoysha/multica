@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -33,28 +34,38 @@ type Store interface {
 	GetChannelChatSessionBindingBySessionAny(ctx context.Context, chatSessionID pgtype.UUID) (db.ChannelChatSessionBinding, error)
 	GetChatSession(ctx context.Context, id pgtype.UUID) (db.ChatSession, error)
 	GetAgent(ctx context.Context, id pgtype.UUID) (db.Agent, error)
+	GetIssue(ctx context.Context, id pgtype.UUID) (db.Issue, error)
+	GetProjectInWorkspace(ctx context.Context, arg db.GetProjectInWorkspaceParams) (db.Project, error)
+	GetIssueWorkflow(ctx context.Context, arg db.GetIssueWorkflowParams) (db.IssueWorkflow, error)
+	ListCommentsForIssue(ctx context.Context, arg db.ListCommentsForIssueParams) ([]db.Comment, error)
+	ListIssueSubscribers(ctx context.Context, issueID pgtype.UUID) ([]db.IssueSubscriber, error)
 }
 
 // JobKind identifies which domain event triggered a push job.
 type JobKind string
 
 const (
-	JobKindInboxNew JobKind = "inbox:new"
-	JobKindChatDone JobKind = "chat:done"
+	JobKindInboxNew      JobKind = "inbox:new"
+	JobKindLabelQuestion JobKind = "issue_label:question"
 )
 
 // Job carries the lightweight data extracted synchronously on the event bus so
 // all DB lookups and APNs HTTP/2 calls run asynchronously in worker goroutines.
 type Job struct {
-	Kind          JobKind
-	UserID        string
-	WorkspaceID   string
-	InboxItemID   string
-	IssueID       string
-	ChatSessionID string
-	TaskID        string
-	Title         string
-	Body          string
+	Kind               JobKind
+	UserID             string
+	WorkspaceID        string
+	InboxItemID        string
+	IssueID            string
+	ChatSessionID      string
+	TaskID             string
+	Title              string
+	Body               string
+	NotifType          string
+	ActorType          string
+	StatusTo           string
+	CommentID          string
+	PushActionRequired bool
 }
 
 // Dispatcher asynchronously resolves notification preferences, device tokens,
@@ -146,7 +157,14 @@ func (d *Dispatcher) WaitWithTimeout(timeout time.Duration) bool {
 // Enqueue submits a push job without blocking the caller. It is a no-op when
 // push delivery is disabled, stopped, or missing required IDs.
 func (d *Dispatcher) Enqueue(job Job) {
-	if !d.Enabled() || job.UserID == "" || job.WorkspaceID == "" {
+	if !d.Enabled() || job.WorkspaceID == "" {
+		return
+	}
+	if job.Kind == JobKindLabelQuestion {
+		if job.IssueID == "" {
+			return
+		}
+	} else if job.UserID == "" {
 		return
 	}
 
@@ -178,47 +196,128 @@ func (d *Dispatcher) Dispatch(ctx context.Context, job Job) {
 	if !d.Enabled() || d.store == nil {
 		return
 	}
-	userUUID, err := util.ParseUUID(job.UserID)
-	if err != nil || !userUUID.Valid {
-		return
-	}
 	wsUUID, err := util.ParseUUID(job.WorkspaceID)
 	if err != nil || !wsUUID.Valid {
 		return
 	}
 
-	tokens, err := d.store.ListUserPushTokensByUserID(ctx, userUUID)
-	if err != nil {
-		d.logger.WarnContext(ctx, "apns: list user push tokens failed",
-			"user_id", job.UserID, "error", err)
-		return
-	}
-	if len(tokens) == 0 {
-		return
-	}
-
-	muted, err := d.isSystemNotificationsMuted(ctx, wsUUID, userUUID)
-	if err != nil {
-		d.logger.WarnContext(ctx, "apns: read notification preferences failed",
-			"user_id", job.UserID, "workspace_id", job.WorkspaceID, "error", err)
-		// Continue on transient preference-read errors so notifications are not silently lost.
-	} else if muted {
-		return
-	}
-
-	var msg Message
 	switch job.Kind {
+	case JobKindLabelQuestion:
+		d.dispatchLabelQuestion(ctx, wsUUID, job)
 	case JobKindInboxNew:
+		userUUID, err := util.ParseUUID(job.UserID)
+		if err != nil || !userUUID.Valid {
+			return
+		}
+		tokens, err := d.store.ListUserPushTokensByUserID(ctx, userUUID)
+		if err != nil {
+			d.logger.WarnContext(ctx, "apns: list user push tokens failed",
+				"user_id", job.UserID, "error", err)
+			return
+		}
+		if len(tokens) == 0 {
+			return
+		}
+		muted, err := d.isSystemNotificationsMuted(ctx, wsUUID, userUUID)
+		if err != nil {
+			d.logger.WarnContext(ctx, "apns: read notification preferences failed",
+				"user_id", job.UserID, "workspace_id", job.WorkspaceID, "error", err)
+			// Continue on transient preference-read errors so notifications are not silently lost.
+		} else if muted {
+			return
+		}
 		msg, ok := d.buildInboxMessage(ctx, wsUUID, userUUID, job)
 		if !ok {
 			return
 		}
 		d.deliverToTokens(ctx, tokens, msg)
-	case JobKindChatDone:
-		var ok bool
-		msg, ok = d.buildChatDoneMessage(ctx, wsUUID, job)
-		if !ok {
+	}
+}
+
+func (d *Dispatcher) dispatchLabelQuestion(ctx context.Context, wsUUID pgtype.UUID, job Job) {
+	issueUUID, err := util.ParseUUID(job.IssueID)
+	if err != nil || !issueUUID.Valid {
+		return
+	}
+	issue, err := d.store.GetIssue(ctx, issueUUID)
+	if err != nil || !issue.ID.Valid || util.UUIDToString(issue.WorkspaceID) != util.UUIDToString(wsUUID) {
+		return
+	}
+
+	// Collect member assignee, member creator, and active member subscribers.
+	// Never exclude the event actor: CLI label additions authenticate as the owner.
+	seen := map[string]struct{}{}
+	var recipients []pgtype.UUID
+	addRecipient := func(userType string, uid pgtype.UUID) {
+		if userType != "member" || !uid.Valid {
 			return
+		}
+		key := util.UUIDToString(uid)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		recipients = append(recipients, uid)
+	}
+	if issue.AssigneeType.Valid {
+		addRecipient(issue.AssigneeType.String, issue.AssigneeID)
+	}
+	addRecipient(issue.CreatorType, issue.CreatorID)
+	if subs, err := d.store.ListIssueSubscribers(ctx, issue.ID); err == nil {
+		for _, sub := range subs {
+			if sub.UnsubscribedAt.Valid {
+				continue
+			}
+			addRecipient(sub.UserType, sub.UserID)
+		}
+	} else {
+		d.logger.WarnContext(ctx, "apns: list issue subscribers failed",
+			"issue_id", job.IssueID, "error", err)
+	}
+	if len(recipients) == 0 {
+		return
+	}
+
+	ws, _ := d.store.GetWorkspace(ctx, wsUUID)
+	title := formatIssuePushTitle(ws, &issue, job.Title)
+	commentID, cleaned := d.latestNonSystemComment(ctx, wsUUID, issue.ID)
+	body := "AI 有问题等你回答，请进卡片查看并回复"
+	if cleaned != "" {
+		body = "有问题等你回答：" + cleaned
+	}
+
+	data := map[string]any{
+		"type":           "inbox",
+		"workspace_slug": ws.Slug,
+		"issue_id":       job.IssueID,
+	}
+	if commentID != "" {
+		data["comment_id"] = commentID
+	}
+
+	for _, uid := range recipients {
+		uidStr := util.UUIDToString(uid)
+		tokens, err := d.store.ListUserPushTokensByUserID(ctx, uid)
+		if err != nil {
+			d.logger.WarnContext(ctx, "apns: list user push tokens failed",
+				"user_id", uidStr, "error", err)
+			continue
+		}
+		if len(tokens) == 0 {
+			continue
+		}
+		muted, err := d.isSystemNotificationsMuted(ctx, wsUUID, uid)
+		if err != nil {
+			d.logger.WarnContext(ctx, "apns: read notification preferences failed",
+				"user_id", uidStr, "workspace_id", job.WorkspaceID, "error", err)
+		} else if muted {
+			continue
+		}
+		msg := Message{
+			Title: title,
+			Body:  body,
+			Badge: d.countUnreadBadge(ctx, uid),
+			Data:  data,
 		}
 		d.deliverToTokens(ctx, tokens, msg)
 	}
@@ -242,122 +341,178 @@ func (d *Dispatcher) isSystemNotificationsMuted(ctx context.Context, wsUUID, use
 	return prefs["system_notifications"] == "muted", nil
 }
 
-func (d *Dispatcher) resolveWorkspaceSlug(ctx context.Context, wsUUID pgtype.UUID) string {
-	ws, err := d.store.GetWorkspace(ctx, wsUUID)
+func (d *Dispatcher) countUnreadBadge(ctx context.Context, userUUID pgtype.UUID) *int {
+	counts, err := d.store.CountUnreadInboxByWorkspace(ctx, userUUID)
 	if err != nil {
-		return ""
+		return nil
 	}
-	return ws.Slug
+	total := 0
+	for _, row := range counts {
+		total += int(row.Count)
+	}
+	return &total
+}
+
+func formatIssuePushTitle(ws db.Workspace, issue *db.Issue, fallback string) string {
+	if issue != nil {
+		if ws.IssuePrefix != "" && issue.Number > 0 && issue.Title != "" {
+			return fmt.Sprintf("%s-%d %s", ws.IssuePrefix, issue.Number, issue.Title)
+		}
+		if issue.Title != "" {
+			return issue.Title
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "Multica"
+}
+
+func (d *Dispatcher) latestNonSystemComment(ctx context.Context, wsUUID, issueUUID pgtype.UUID) (string, string) {
+	comments, err := d.store.ListCommentsForIssue(ctx, db.ListCommentsForIssueParams{
+		IssueID:     issueUUID,
+		WorkspaceID: wsUUID,
+		Limit:       20,
+	})
+	if err != nil {
+		return "", ""
+	}
+	// ListCommentsForIssue returns the most recent N comments ordered ASC.
+	for i := len(comments) - 1; i >= 0; i-- {
+		c := comments[i]
+		if c.AuthorType == "system" || c.DeletedAt.Valid {
+			continue
+		}
+		return util.UUIDToString(c.ID), CleanMarkdownText(c.Content)
+	}
+	return "", ""
+}
+
+func (d *Dispatcher) isSimpleWorkflowTodoHandoff(ctx context.Context, wsUUID pgtype.UUID, issue *db.Issue) bool {
+	if issue == nil || issue.Status != "todo" || !issue.ProjectID.Valid {
+		return false
+	}
+	project, err := d.store.GetProjectInWorkspace(ctx, db.GetProjectInWorkspaceParams{
+		ID:          issue.ProjectID,
+		WorkspaceID: wsUUID,
+	})
+	if err != nil || !project.WorkflowID.Valid {
+		return false
+	}
+	wf, err := d.store.GetIssueWorkflow(ctx, db.GetIssueWorkflowParams{
+		ID:          project.WorkflowID,
+		WorkspaceID: wsUUID,
+	})
+	if err != nil {
+		return false
+	}
+	return !workflowHasInReviewStep(wf.Steps)
+}
+
+func workflowHasInReviewStep(raw []byte) bool {
+	var steps []struct {
+		StatusKey string `json:"status_key"`
+	}
+	if err := json.Unmarshal(raw, &steps); err != nil || len(steps) == 0 {
+		// Fail closed when workflow steps cannot be parsed.
+		return true
+	}
+	for _, s := range steps {
+		if s.StatusKey == "in_review" {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Dispatcher) buildInboxMessage(ctx context.Context, wsUUID, userUUID pgtype.UUID, job Job) (Message, bool) {
-	title := job.Title
-	if title == "" {
-		title = "Multica"
+	var issue *db.Issue
+	if job.IssueID != "" {
+		if issueUUID, err := util.ParseUUID(job.IssueID); err == nil && issueUUID.Valid {
+			if fetched, err := d.store.GetIssue(ctx, issueUUID); err == nil &&
+				util.UUIDToString(fetched.WorkspaceID) == util.UUIDToString(wsUUID) {
+				issue = &fetched
+			}
+		}
 	}
 
-	var badge *int
-	if counts, err := d.store.CountUnreadInboxByWorkspace(ctx, userUUID); err == nil {
-		total := 0
-		for _, row := range counts {
-			total += int(row.Count)
+	commentID := job.CommentID
+	var body string
+
+	switch job.NotifType {
+	case "status_changed":
+		switch job.StatusTo {
+		case "in_review":
+			body = "等你验收（In Review），请查看改动并决定是否通过"
+		case "blocked":
+			body = "任务已阻塞，需要你查看原因并介入处理"
+			if issue != nil {
+				latestID, cleaned := d.latestNonSystemComment(ctx, wsUUID, issue.ID)
+				if cleaned != "" {
+					body = "任务已阻塞：" + cleaned
+				}
+				if commentID == "" && latestID != "" {
+					commentID = latestID
+				}
+			}
+		default:
+			return Message{}, false
 		}
-		badge = &total
+	case "mentioned":
+		if cleaned := CleanMarkdownText(job.Body); cleaned != "" {
+			body = "提到了你：" + cleaned
+		} else {
+			body = "在卡片中提到了你，请查看并回复"
+		}
+	case "task_failed":
+		body = "Agent 执行失败，需要你查看错误并决定重试或处理"
+	case "new_comment":
+		if !job.PushActionRequired {
+			return Message{}, false
+		}
+		if cleaned := CleanMarkdownText(job.Body); cleaned != "" {
+			body = cleaned
+		} else {
+			body = "有需要你处理的任务提醒，请进卡片查看"
+		}
+	case "issue_assigned":
+		if job.ActorType != "agent" || issue == nil {
+			return Message{}, false
+		}
+		if issue.Status == "to_design" {
+			body = "设计方案已更新，等你审阅拍板"
+		} else if d.isSimpleWorkflowTodoHandoff(ctx, wsUUID, issue) {
+			body = "已完成交付，等你确认并标记测试通过"
+		} else {
+			return Message{}, false
+		}
+	default:
+		return Message{}, false
 	}
+
+	ws, _ := d.store.GetWorkspace(ctx, wsUUID)
+	title := formatIssuePushTitle(ws, issue, job.Title)
 
 	data := map[string]any{
 		"type":           "inbox",
-		"workspace_slug": d.resolveWorkspaceSlug(ctx, wsUUID),
-		"inbox_item_id":  job.InboxItemID,
+		"workspace_slug": ws.Slug,
+	}
+	if job.InboxItemID != "" {
+		data["inbox_item_id"] = job.InboxItemID
 	}
 	if job.IssueID != "" {
 		data["issue_id"] = job.IssueID
 	}
-
-	return Message{
-		Title: title,
-		Body:  job.Body,
-		Badge: badge,
-		Data:  data,
-	}, true
-}
-
-func (d *Dispatcher) buildChatDoneMessage(ctx context.Context, wsUUID pgtype.UUID, job Job) (Message, bool) {
-	if job.Body == "" || job.ChatSessionID == "" {
-		return Message{}, false
-	}
-
-	sessionUUID, err := util.ParseUUID(job.ChatSessionID)
-	if err != nil || !sessionUUID.Valid {
-		return Message{}, false
-	}
-
-	// Only notify for direct human chat turns, never external IM channels
-	// (Slack / Lark / DingTalk / WeCom / Telegram).
-	isChannelTurn, err := d.isExternalChannelChatTurn(ctx, sessionUUID, job.TaskID)
-	if err != nil {
-		d.logger.WarnContext(ctx, "apns: failed to verify chat origin, skipping push",
-			"chat_session_id", job.ChatSessionID, "task_id", job.TaskID, "error", err)
-		return Message{}, false
-	}
-	if isChannelTurn {
-		return Message{}, false
-	}
-
-	title := d.resolveChatPushTitle(ctx, sessionUUID)
-
-	data := map[string]any{
-		"type":            "chat_done",
-		"workspace_slug":  d.resolveWorkspaceSlug(ctx, wsUUID),
-		"chat_session_id": job.ChatSessionID,
-	}
-	if job.TaskID != "" {
-		data["task_id"] = job.TaskID
+	if commentID != "" {
+		data["comment_id"] = commentID
 	}
 
 	return Message{
 		Title: title,
-		Body:  job.Body,
+		Body:  body,
+		Badge: d.countUnreadBadge(ctx, userUUID),
 		Data:  data,
 	}, true
-}
-
-func (d *Dispatcher) isExternalChannelChatTurn(ctx context.Context, sessionUUID pgtype.UUID, rawTaskID string) (bool, error) {
-	if taskUUID, err := util.ParseUUID(rawTaskID); err == nil && taskUUID.Valid {
-		origin, err := d.store.GetTaskChannelOrigin(ctx, taskUUID)
-		if err == nil {
-			return origin.ChannelIngested, nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return true, err
-		}
-	}
-
-	// Fallback when task row is absent: treat any channel-bound session as external.
-	_, err := d.store.GetChannelChatSessionBindingBySessionAny(ctx, sessionUUID)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	return true, err
-}
-
-func (d *Dispatcher) resolveChatPushTitle(ctx context.Context, sessionUUID pgtype.UUID) string {
-	cs, err := d.store.GetChatSession(ctx, sessionUUID)
-	if err != nil {
-		return "New reply"
-	}
-	if cs.AgentID.Valid {
-		if agent, err := d.store.GetAgent(ctx, cs.AgentID); err == nil && agent.Name != "" {
-			return agent.Name
-		}
-	}
-	if cs.Title != "" {
-		return cs.Title
-	}
-	return "New reply"
 }
 
 func (d *Dispatcher) deliverToTokens(ctx context.Context, tokens []db.UserPushToken, msg Message) {
