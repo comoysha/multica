@@ -531,6 +531,27 @@ func notifyRecipient(
 	body string,
 	details []byte,
 ) {
+	notifyRecipientWithExtra(ctx, queries, bus, recipientType, recipientID, workspaceID, e,
+		issueID, issueStatus, notifType, severity, title, body, details, nil)
+}
+
+func notifyRecipientWithExtra(
+	ctx context.Context,
+	queries *db.Queries,
+	bus *events.Bus,
+	recipientType string,
+	recipientID string,
+	workspaceID string,
+	e events.Event,
+	issueID string,
+	issueStatus string,
+	notifType string,
+	severity string,
+	title string,
+	body string,
+	details []byte,
+	extraPayload map[string]any,
+) {
 	// Check notification preferences for member recipients.
 	if recipientType == "member" {
 		prefs := loadUserPrefs(ctx, queries, workspaceID, []string{recipientID})
@@ -564,12 +585,16 @@ func notifyRecipient(
 
 	resp := inboxItemToResponse(item)
 	resp["issue_status"] = issueStatus
+	payload := map[string]any{"item": resp}
+	for k, v := range extraPayload {
+		payload[k] = v
+	}
 	bus.Publish(events.Event{
 		Type:        protocol.EventInboxNew,
 		WorkspaceID: workspaceID,
 		ActorType:   e.ActorType,
 		ActorID:     e.ActorID,
-		Payload:     map[string]any{"item": resp},
+		Payload:     payload,
 	})
 }
 
@@ -981,9 +1006,10 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 			commentDetails)
 
 		if notifySelf, _ := payload["notify_self"].(bool); notifySelf && e.ActorType == "member" && e.ActorID != "" {
-			notifyRecipient(ctx, queries, bus, "member", e.ActorID, e.WorkspaceID, e,
+			notifyRecipientWithExtra(ctx, queries, bus, "member", e.ActorID, e.WorkspaceID, e,
 				issueID, issueStatus, "new_comment", "info",
-				issueTitle, commentContent, commentDetails)
+				issueTitle, commentContent, commentDetails,
+				map[string]any{"push_action_required": true})
 		}
 
 		// Notify @mentions in comment content.

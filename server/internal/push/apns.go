@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -318,16 +319,38 @@ func buildAPNSPayload(msg Message) ([]byte, error) {
 		aps["badge"] = *msg.Badge
 	}
 
-	payload := make(map[string]any, len(msg.Data)+1)
+	payload := make(map[string]any, len(msg.Data)+2)
+	dataCopy := make(map[string]any, len(msg.Data))
 	for k, v := range msg.Data {
-		if k == "aps" || k == "" {
+		if k == "aps" || k == "body" || k == "" {
 			continue
 		}
 		payload[k] = v
+		dataCopy[k] = v
+	}
+	if len(dataCopy) > 0 {
+		// expo-notifications on iOS reads request.content.data from top-level "body".
+		payload["body"] = dataCopy
 	}
 	payload["aps"] = aps
 
 	return json.Marshal(payload)
+}
+
+var (
+	htmlCommentRE     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	markdownLinkRE    = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
+	markdownHeadingRE = regexp.MustCompile(`(?m)^\s*#{1,6}\s+`)
+)
+
+// CleanMarkdownText strips common Markdown/HTML noise so push alerts read
+// cleanly on lock screens.
+func CleanMarkdownText(s string) string {
+	cleaned := htmlCommentRE.ReplaceAllString(s, " ")
+	cleaned = markdownLinkRE.ReplaceAllString(cleaned, "$1")
+	cleaned = markdownHeadingRE.ReplaceAllString(cleaned, "")
+	cleaned = strings.ReplaceAll(cleaned, "**", "")
+	return normalizePushText(cleaned)
 }
 
 func normalizePushText(s string) string {

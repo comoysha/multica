@@ -479,9 +479,10 @@ func (h *Handler) AttachLabel(w http.ResponseWriter, r *http.Request) {
 	resp := labelsToResponse(labels)
 	if attached.Changed {
 		h.publish(protocol.EventIssueLabelsChanged, uuidToString(issue.WorkspaceID), "member", userID, map[string]any{
-			"issue_id":       uuidToString(issue.ID),
-			"labels":         resp,
-			"issue_revision": attached.IssueRevision,
+			"issue_id":         uuidToString(issue.ID),
+			"labels":           resp,
+			"issue_revision":   attached.IssueRevision,
+			"added_label_name": label.Name,
 		})
 	}
 	payload := map[string]any{"labels": resp}
