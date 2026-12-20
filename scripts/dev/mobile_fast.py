@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 
 CONFIG = Path.home() / '.config/multica-mobile/config.json'
 STATE = Path.home() / '.local/state/multica-mobile'
+NOTIFY = Path.home() / 'dev-platform/tools/notify/notify.py'
 LABEL = 'com.multica.mobile-metro'
 REPO = 'comoysha/multica'
 BRANCH = 'dev/mobile'
@@ -57,9 +58,68 @@ def clean(root):
 def event(root, action, before, **details):
     record = dict(time=datetime.now(timezone(timedelta(hours=8))).isoformat(), action=action,
                   before=before, after=git(root, 'rev-parse', 'HEAD'), **details)
+    STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'history.jsonl').open('a') as out:
         out.write(json.dumps(record) + '\n')
     return record
+
+
+def read_history():
+    history = STATE / 'history.jsonl'
+    if not history.is_file():
+        return []
+    records = []
+    for line in history.read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            records.append(item)
+    return records
+
+
+def last_delivered_sha(records):
+    for item in reversed(records):
+        if item.get('action') == 'after_sync_native_required':
+            continue
+        after = item.get('after')
+        if isinstance(after, str) and after.strip():
+            return after.strip()
+    return None
+
+
+def commit_exists(root, sha):
+    result = run('git', 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}',
+                 cwd=root, capture=True, check=False)
+    return result.returncode == 0
+
+
+def notify_native_required(head, native_files):
+    message = ('本次合入 dev/mobile 涉及原生/依赖变动，未执行 Metro 热重载，'
+               '请按需在构建池重打 ios-development-client 客户端')
+    print(f'{message}\ncommit: {head[:9]}\nnative files:\n' + '\n'.join(native_files))
+    if not NOTIFY.is_file():
+        return False
+    try:
+        result = run(
+            sys.executable,
+            str(NOTIFY),
+            'mobile.native_required',
+            'project=multica',
+            f'branch={BRANCH}',
+            f'commit={head[:9]}',
+            f'files={",".join(native_files)}',
+            f'message={message}',
+            capture=True,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.CalledProcessError):
+        return False
 
 
 def service(action, check=True):
@@ -226,6 +286,51 @@ def deliver(number):
         print(json.dumps(record))
 
 
+def after_sync():
+    if not CONFIG.is_file():
+        print(f'No mobile fast-dev config at {CONFIG}; skipping after-sync')
+        return
+    cfg = config()
+    root = cfg['checkout']
+    with locked():
+        head = git(root, 'rev-parse', 'HEAD')
+        records = read_history()
+        before = last_delivered_sha(records)
+        if before and commit_exists(root, before):
+            if before == head or is_ancestor(root, head, before):
+                print(f'Metro checkout is already synced at {before}')
+                return
+            if is_ancestor(root, before, head):
+                native_output = git(root, 'diff', '--name-only', '--no-renames', before, head, '--', *NATIVE)
+                native_files = [line for line in native_output.splitlines() if line]
+                if native_files:
+                    latest = records[-1] if records else None
+                    if (latest and latest.get('action') == 'after_sync_native_required'
+                            and latest.get('after') == head):
+                        print(f'Native/dependency change at {head[:9]} already recorded; skipping Metro reload')
+                        return
+                    record = event(root, 'after_sync_native_required', before, native_files=native_files)
+                    notify_native_required(head, native_files)
+                    print(json.dumps(record))
+                    return
+        else:
+            # First run or unreachable history SHA: fall back to a single Metro restart.
+            before = None
+
+        target = f'gui/{os.getuid()}/{LABEL}'
+        if run('launchctl', 'print', target, capture=True, check=False).returncode != 0:
+            print(f'Metro LaunchAgent {LABEL} is not loaded; skipping restart at {head[:9]}')
+            return
+
+        plist = Path.home() / f'Library/LaunchAgents/{LABEL}.plist'
+        run('launchctl', 'bootout', target)
+        wait_for(lambda: metro_port_closed(cfg['port']), 15, 'Previous Metro process did not stop')
+        start_metro(cfg, plist, head)
+        record = event(root, 'after_sync', before)
+        print(json.dumps(record))
+        print(f'Metro 已重启到 {head[:9]}；请在手机客户端点 Reload 查看最新代码')
+
+
 def serve():
     cfg = config()
     root = Path(cfg['checkout'])
@@ -281,7 +386,7 @@ def main():
     p.add_argument('--port', type=int, default=8081)
     p.add_argument('--public-url', help='Persistent HTTPS proxy URL advertised to the phone')
     sub.add_parser('deliver').add_argument('pr', type=int, help=f'GitHub PR number in {REPO}')
-    for name in ['serve', 'status', 'restart']:
+    for name in ['after-sync', 'serve', 'status', 'restart']:
         sub.add_parser(name)
     sub.add_parser('verify-client').add_argument('app', help='Extracted iOS .app directory')
     args = parser.parse_args()
@@ -289,6 +394,8 @@ def main():
         init(args)
     elif args.command == 'deliver':
         deliver(args.pr)
+    elif args.command == 'after-sync':
+        after_sync()
     elif args.command == 'serve':
         serve()
     elif args.command == 'restart':
