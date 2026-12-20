@@ -1,12 +1,15 @@
 {
-  "_说明": "multica（fork）接入共用底座（~/dev-platform）的配置：工作目录隔离、合并闸、测试台、iOS 主包与手机分支测试包、Mac 主包与桌面分支测试包、按改动跑测试。本机正在用的 Multica 跑的是官方镜像、不从这个仓库部署，所以不登记 main.after_sync 和 release.deploy。iOS 主包连本机自己的 Multica：服务器地址是本机私有配置，写在安装页工具的 apps.json（build_settings），不进仓库（仓库公开）。Mac 主包（multica-mac 同在那里登记）连本机靠 ~/.multica/desktop.json，也不在仓库里。",
-  "linear_project": "multica",
-  "base_branch": "main",
+  "_说明": "multica（fork）dev/mobile 移动端接入共用底座（~/dev-platform）的配置：采用通用 Expo 双层交付规范。日常 JS/UI 改动通过 merge.checks + gate.py prepare → in_review → 标「测试通过」自动合入 dev/mobile，sync_main.sh 快进后由 main.after_sync 调用 scripts/dev/mobile_fast.py after-sync 自动重启常驻 Metro，手机 Reload 即可；命中 NATIVE 原生/依赖变动时自动拦截热重载并提醒按需使用 remote_build.recipes.ios-development-client 重打 Debug 开发客户端。本机正在用的 Multica 后端跑的是官方镜像、不从这个仓库部署，所以不登记 release.deploy。Mac 主包（multica-mac）连本机靠 ~/.multica/desktop.json，也不在仓库里。",
+  "multica_project": "multica",
+  "base_branch": "dev/mobile",
   "node": "22",
   "merge": {
-    "checks": "pnpm -C apps/mobile exec vitest run && pnpm -C apps/mobile typecheck",
+    "checks": "pnpm --filter @multica/mobile typecheck && pnpm --filter @multica/mobile lint && pnpm --filter @multica/mobile test",
     "method": "squash",
-    "on_confirmed": "~/dev-platform/tools/merge/gate.py confirm --linear"
+    "on_confirmed": "~/dev-platform/tools/merge/gate.py confirm --multica"
+  },
+  "main": {
+    "after_sync": "python3 scripts/dev/mobile_fast.py after-sync"
   },
   "worktree": {
     "port_range": [
@@ -23,13 +26,6 @@
   },
   "release": {
     "packages": {
-      "ios": {
-        "hub_id": "multica",
-        "paths": "^apps/mobile/",
-        "settings": [
-          "CURRENT_PROJECT_VERSION={commit_count}"
-        ]
-      },
       "mac": {
         "hub_id": "multica-mac",
         "paths": "^(apps/desktop/|packages/core/|packages/views/|packages/ui/)"
@@ -37,10 +33,6 @@
     },
     "branch_package": {
       "platforms": {
-        "ios": {
-          "paths": "^(apps/mobile/|server/|packages/core/|scripts/dev/(publish_ios_test_build\\.sh|testbench_auth\\.py|dp_env\\.sh)$|scripts/dev-env\\.sh$)",
-          "publish": "scripts/dev/publish_ios_test_build.sh"
-        },
         "mac": {
           "paths": "^(apps/desktop/|server/|packages/core/|packages/views/|packages/ui/|scripts/dev/(publish_mac_test_build\\.sh|testbench_auth\\.py|dp_env\\.sh)$|scripts/dev-env\\.sh$)",
           "publish": "scripts/dev/publish_mac_test_build.sh"
@@ -50,7 +42,8 @@
   },
   "not_needed": {
     "release.deploy": "本机正在用的 Multica 跑的是官方镜像（docker compose），不从这个仓库部署，没有要盯梢的线上部署。",
-    "main.after_sync": "本机正在用的 Multica 跑的是官方镜像（容器 multica-backend-1 等），不跑主库代码，合并后主库上没有要跟着重启的本机服务。"
+    "release.packages.ios": "dev/mobile 采用 Expo 双层交付：日常 JS/UI 改动通过 main.after_sync 自动重启常驻 Metro 热重载；原生/依赖变动时提醒按需使用 remote_build.recipes.ios-development-client 重打 Debug 开发客户端。",
+    "release.branch_package.platforms.ios": "同上，日常 JS/UI 改动不打 iOS 分支包，避免触发 acceptance.requires_ios 与耗时真机编译。"
   },
   "tests": {
     "runner": "cd apps/mobile && pnpm exec vitest run $(printf '%s\\n' {tests} | sed 's#^apps/mobile/##')",

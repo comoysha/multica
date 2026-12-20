@@ -3,9 +3,14 @@ import json
 import plistlib
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
 import mobile_fast as fast
 
@@ -262,6 +267,138 @@ class IntegrationTest(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 with fast.locked():
                     self.fail('Second integration acquired the lock')
+
+
+class AfterSyncTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        fast.run('git', 'init', '-q', '-b', fast.BRANCH, cwd=self.repo)
+        fast.run('git', 'config', 'user.name', 'Fixture', cwd=self.repo)
+        fast.run('git', 'config', 'user.email', 'fixture@example.invalid', cwd=self.repo)
+        self.before = self.commit('apps/mobile/app/_layout.tsx', 'base')
+        cfg = self.root / 'config.json'
+        cfg.write_text(json.dumps(dict(checkout=str(self.repo), port=8081)))
+        self.notify = self.root / 'notify.py'
+        self.notify.write_text('# fixture\n')
+        self.enterContext(patch.object(fast, 'CONFIG', cfg))
+        self.enterContext(patch.object(fast, 'STATE', self.root / 'state'))
+        self.enterContext(patch.object(fast, 'NOTIFY', self.notify))
+        self.start_metro = self.enterContext(patch.object(fast, 'start_metro'))
+        self.enterContext(patch.object(fast, 'metro_port_closed', return_value=True))
+        self.launchctl = []
+        self.notify_calls = []
+        self.loaded = True
+        original = fast.run
+
+        def run(*args, **kwargs):
+            if args[0] == 'launchctl':
+                action = args[1]
+                self.launchctl.append(action)
+                if action == 'bootout':
+                    self.loaded = False
+                return subprocess.CompletedProcess(args, int(action == 'print' and not self.loaded), '')
+            if len(args) > 1 and str(args[1]) == str(self.notify):
+                self.notify_calls.append(args)
+                return subprocess.CompletedProcess(args, 0, '')
+            return original(*args, **kwargs)
+
+        self.enterContext(patch.object(fast, 'run', run))
+
+    def commit(self, path, value):
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(value)
+        fast.run('git', 'add', path, cwd=self.repo)
+        fast.run('git', 'commit', '-qm', value, cwd=self.repo)
+        return fast.git(self.repo, 'rev-parse', 'HEAD')
+
+    def write_history(self, records):
+        fast.STATE.mkdir(parents=True, exist_ok=True)
+        (fast.STATE / 'history.jsonl').write_text(
+            '\n'.join(json.dumps(item) for item in records) + '\n'
+        )
+
+    def read_history(self):
+        return [json.loads(line) for line in (fast.STATE / 'history.jsonl').read_text().splitlines()]
+
+    def test_js_change_restarts_metro_and_records_after_sync(self):
+        self.write_history([dict(action='deliver', before=self.before, after=self.before)])
+        head = self.commit('apps/mobile/app/_layout.tsx', 'updated ui')
+
+        fast.after_sync()
+
+        self.assertEqual(self.launchctl, ['print', 'bootout'])
+        self.start_metro.assert_called_once()
+        self.assertEqual(self.start_metro.call_args[0][2], head)
+        self.assertEqual(self.notify_calls, [])
+        record = self.read_history()[-1]
+        self.assertEqual(record['action'], 'after_sync')
+        self.assertEqual((record['before'], record['after']), (self.before, head))
+
+    def test_native_change_skips_reload_records_and_notifies(self):
+        self.write_history([dict(action='after_sync', before=self.before, after=self.before)])
+        native_head = self.commit('apps/mobile/package.json', '{"name": "@multica/mobile"}')
+
+        fast.after_sync()
+        fast.after_sync()
+
+        self.assertEqual(self.launchctl, [])
+        self.start_metro.assert_not_called()
+        self.assertEqual(len(self.notify_calls), 1)
+        self.assertEqual(self.notify_calls[0][2], 'mobile.native_required')
+        records = self.read_history()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[-1]['action'], 'after_sync_native_required')
+        self.assertEqual(records[-1]['before'], self.before)
+        self.assertEqual(records[-1]['after'], native_head)
+        self.assertEqual(records[-1]['native_files'], ['apps/mobile/package.json'])
+
+        # A follow-up JS commit on top of an un-rebuilt native commit stays blocked.
+        js_head = self.commit('apps/mobile/app/_layout.tsx', 'js after native')
+        fast.after_sync()
+        self.assertEqual(self.launchctl, [])
+        self.start_metro.assert_not_called()
+        self.assertEqual(len(self.notify_calls), 2)
+        latest = self.read_history()[-1]
+        self.assertEqual(latest['action'], 'after_sync_native_required')
+        self.assertEqual((latest['before'], latest['after']), (self.before, js_head))
+        self.assertEqual(latest['native_files'], ['apps/mobile/package.json'])
+
+    def test_same_sha_is_idempotent(self):
+        self.write_history([dict(action='after_sync', before=self.before, after=self.before)])
+
+        fast.after_sync()
+
+        self.assertEqual(self.launchctl, [])
+        self.start_metro.assert_not_called()
+        self.assertEqual(self.notify_calls, [])
+        self.assertEqual(len(self.read_history()), 1)
+
+    def test_missing_history_falls_back_to_restart(self):
+        fast.after_sync()
+
+        self.assertEqual(self.launchctl, ['print', 'bootout'])
+        self.start_metro.assert_called_once()
+        self.assertEqual(self.start_metro.call_args[0][2], self.before)
+        record = self.read_history()[-1]
+        self.assertEqual(record['action'], 'after_sync')
+        self.assertIsNone(record['before'])
+        self.assertEqual(record['after'], self.before)
+
+    def test_unloaded_launch_agent_skips_restart(self):
+        self.loaded = False
+        self.write_history([dict(action='after_sync', before=self.before, after=self.before)])
+        self.commit('apps/mobile/app/_layout.tsx', 'updated ui')
+
+        fast.after_sync()
+
+        self.assertEqual(self.launchctl, ['print'])
+        self.start_metro.assert_not_called()
+        self.assertEqual(len(self.read_history()), 1)
 
 
 if __name__ == '__main__':
