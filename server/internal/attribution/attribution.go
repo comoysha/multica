@@ -119,6 +119,9 @@ const (
 	// The dedicated chat_session_id column still exists for its own consumers;
 	// this makes the attribution UI's jump-to-evidence path uniform (MUL-4302 §2).
 	EvidenceChat EvidenceKind = "chat"
+	// EvidenceDocComment points at the doc discussion comment that started
+	// the run (MUL-9933).
+	EvidenceDocComment EvidenceKind = "doc_comment"
 )
 
 // TriggerKind enumerates every path that can enqueue a run. Kept as an explicit
@@ -137,6 +140,7 @@ const (
 	KindStageWakeup       TriggerKind = "stage_wakeup"
 	KindQuickCreate       TriggerKind = "quick_create"
 	KindChat              TriggerKind = "chat"
+	KindDocComment        TriggerKind = "doc_comment"
 	KindAutopilotSchedule TriggerKind = "autopilot_schedule"
 	KindAutopilotWebhook  TriggerKind = "autopilot_webhook"
 	KindAutopilotManual   TriggerKind = "autopilot_manual"
@@ -355,6 +359,38 @@ func ClassifyDirect(f DirectFacts) Result {
 	}
 }
 
+// ActingRunFacts are the facts about the live run an agent wrote an issue from.
+type ActingRunFacts struct {
+	IssueID pgtype.UUID
+	TaskID  pgtype.UUID
+	// Originator is the human the run acts for; invalid when it has none, or no
+	// longer lends one.
+	Originator pgtype.UUID
+	// Accountable is the run's accountable_user_id, copied down when it has no
+	// originator (MUL-4302 §3.2).
+	Accountable pgtype.UUID
+}
+
+// ClassifyActingRun resolves attribution for a run an agent's issue write
+// starts: a delegation from the run that wrote it. It never names anyone the
+// acting run does not already carry.
+func ClassifyActingRun(f ActingRunFacts) Result {
+	r := Result{
+		Source:              SourceUnattributed,
+		DelegatedFromTaskID: f.TaskID,
+		EvidenceKind:        EvidenceIssueAssignment,
+		EvidenceRefID:       f.IssueID,
+	}
+	if f.Originator.Valid {
+		r.UserID = f.Originator
+		r.Source = SourceDelegation
+	} else if f.Accountable.Valid {
+		r.AccountableUserID = f.Accountable
+		r.Source = SourceDelegation
+	}
+	return finalizeAttribution(r)
+}
+
 // DirectHumanRun builds attribution for a run a member triggered directly through
 // a path that carries no issue and no trigger comment — a chat message or a
 // quick-create request. userID is the member who acted (the chat sender / the
@@ -492,7 +528,9 @@ type SubscriptionFacts struct {
 // Use the originator copied through delegation, but require proof that the chain
 // began with SourceDirectHuman. A schedule/webhook's authorization principal is
 // not a request to receive notifications. Unproven roots, degraded attribution,
-// and autopilot-origin issues receive no inferred subscription.
+// and autopilot-origin issues receive no inferred subscription. A one-shot wakeup
+// set during the request continues it; a recurring one is an automation and
+// inherits nobody (MUL-11718).
 //
 // Quick-create keeps the creator tier; agent-created work uses the reduced
 // delegated tier. Lineage lookup is bounded to 32 hops; exceeding it leaves the
@@ -513,6 +551,30 @@ func DelegatedSubscriber(f SubscriptionFacts) (pgtype.UUID, string, bool) {
 	default:
 		return pgtype.UUID{}, "", false
 	}
+}
+
+// RequesterFacts are the already-fetched facts about one run, used to decide
+// whether the human it carries asked for its work (GetDelegatedSubscriptionFacts
+// with through_all_wakeups).
+type RequesterFacts struct {
+	Originator pgtype.UUID
+	// RootSource is the originator_source of the chain root behind the run.
+	RootSource Source
+	// RootMemberWakeup is true when that root is a wakeup a member registered
+	// themselves. Such a run is labelled trigger_owner like an autopilot's, but
+	// a person asked for it.
+	RootMemberWakeup bool
+}
+
+// HumanRequester resolves the member who asked for the work a run is doing.
+// The originator alone does not say so: an autopilot run carries whoever armed
+// its trigger, who lent authorization and is not waiting for a result
+// (MUL-11905). An unproven root is not a human request.
+func HumanRequester(f RequesterFacts) (pgtype.UUID, bool) {
+	if !f.Originator.Valid || (f.RootSource != SourceDirectHuman && !f.RootMemberWakeup) {
+		return pgtype.UUID{}, false
+	}
+	return f.Originator, true
 }
 
 // OwnerFallback degrades an UNATTRIBUTED result to owner_fallback (MUL-4302 §3.5):

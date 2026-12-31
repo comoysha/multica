@@ -33,6 +33,7 @@ import {
   issueKeys,
   issueTimelineOptions,
 } from "@/data/queries/issues";
+import { ApiError } from "@/data/api";
 import { useDeleteIssue } from "@/data/mutations/issues";
 import { pinListOptions } from "@/data/queries/pins";
 import { useCreatePin, useDeletePin } from "@/data/mutations/pins";
@@ -45,6 +46,7 @@ import { useReplyTargetStore } from "@/data/stores/reply-target-store";
 import { useT } from "@/lib/i18n";
 import { ISSUE_IDENTIFIER } from "@/lib/markdown/issue-link";
 import { registerActiveNotificationTarget } from "@/lib/push-notifications";
+import { useIsGuest } from "@/lib/use-is-guest";
 
 export default function IssueDetail() {
   // `highlight` + `h` come from inbox deep-link (apps/mobile/app/(app)/
@@ -130,6 +132,8 @@ export default function IssueDetail() {
   const createPin = useCreatePin();
   const deletePin = useDeletePin();
   const { t } = useT("issues");
+  // A guest (MUL-9420) reads and comments: no editing, deleting, or agent runs.
+  const guest = useIsGuest();
 
   // Three-dot menu: Pin/Unpin / Copy link / Open on web (if web URL set) /
   // Delete. Mirrors apps/mobile/app/(app)/[workspace]/project/[id].tsx — same
@@ -144,10 +148,10 @@ export default function IssueDetail() {
       : null;
     const actions = ["cancel", "pin"];
     if (isPinned) actions[1] = "unpin";
-    actions.push("edit");
+    if (!guest) actions.push("edit");
     if (issueLink) actions.push("copy_link");
     if (issueLink) actions.push("open_web");
-    actions.push("delete");
+    if (!guest) actions.push("delete");
     const options = actions.map((action) =>
       action === "cancel"
         ? t("common:actions.cancel")
@@ -163,12 +167,12 @@ export default function IssueDetail() {
                   ? t("menu.open_web")
                   : t("menu.delete_issue"),
     );
-    const destructiveIndex = options.length - 1;
+    const destructiveIndex = actions.indexOf("delete");
     ActionSheetIOS.showActionSheetWithOptions(
       {
         options,
         cancelButtonIndex: 0,
-        destructiveButtonIndex: destructiveIndex,
+        ...(destructiveIndex >= 0 ? { destructiveButtonIndex: destructiveIndex } : {}),
         title: issue.identifier,
       },
       (i) => {
@@ -187,12 +191,18 @@ export default function IssueDetail() {
           confirmDelete(issue, t, () =>
             deleteIssue.mutate(issue.id, {
               onSuccess: () => router.back(),
+              onError: (error) => Alert.alert(
+                t("delete.failed_title"),
+                error instanceof ApiError && error.status === 403
+                  ? t("delete.permission_denied")
+                  : t("delete.failed"),
+              ),
             }),
           );
         }
       },
     );
-  }, [issue, wsSlug, deleteIssue, isPinned, createPin, deletePin, t]);
+  }, [issue, wsSlug, deleteIssue, isPinned, createPin, deletePin, guest, t]);
 
   return (
     <View className="flex-1 bg-background">
@@ -206,7 +216,7 @@ export default function IssueDetail() {
                   {/* Ambient agent-working badge — renders null when no
                    *  active tasks, so it doesn't crowd the header in the
                    *  common case. See agent-header-badge.tsx. */}
-                  <AgentHeaderBadge issueId={id} />
+                  {!guest && <AgentHeaderBadge issueId={id} />}
                   <IconButton
                     name="ellipsis-horizontal"
                     onPress={onPressMore}

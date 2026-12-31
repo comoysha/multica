@@ -38,12 +38,15 @@
  * default elsewhere.
  */
 import { useCallback, useMemo } from "react";
-import { Linking, View } from "react-native";
+import { Alert, Linking, View } from "react-native";
 import { router } from "expo-router";
 import { EnrichedMarkdownText } from "react-native-enriched-markdown";
 import type { Attachment } from "@multica/core/types";
 import { localAuthToken } from "@/data/local-auth";
 import { useWorkspaceStore } from "@/data/workspace-store";
+import { extractOwnApiAttachmentDownloadId } from "@/lib/attachment-url";
+import { useT } from "@/lib/i18n";
+import { openAttachmentUrl } from "@/lib/open-attachment";
 import { preprocessMobileMarkdown } from "./preprocess";
 import { useMarkdownStyle } from "./markdown-style";
 import { splitMarkdown } from "./split-markdown";
@@ -114,6 +117,7 @@ export function Markdown({
   compact = false,
 }: Props) {
   const wsSlug = useWorkspaceStore((s) => s.currentWorkspaceSlug);
+  const { t } = useT("editor");
   const baseStyle = useMarkdownStyle();
   const markdownStyle = useMemo(
     () =>
@@ -131,9 +135,9 @@ export function Markdown({
   );
 
   const segments = useMemo(() => {
-    const processed = preprocessMobileMarkdown(content);
+    const processed = preprocessMobileMarkdown(content, attachments);
     return splitMarkdown(processed);
-  }, [content]);
+  }, [content, attachments]);
 
   const onLinkPress = useCallback(
     ({ url }: { url: string }) => {
@@ -145,6 +149,7 @@ export function Markdown({
       //
       //   mention://issue/<uuid>   → navigate to that issue detail
       //   mention://project/<uuid> → navigate to that project detail
+      //   mention://doc/<uuid>     → open the doc on web (no docs screen in the app)
       //   mention://member/<uuid>  → no-op (no member profile screen yet)
       //   mention://agent/<uuid>   → no-op (no agent profile screen yet)
       //   mention://squad/<uuid>   → no-op (no squad profile screen yet)
@@ -162,6 +167,12 @@ export function Markdown({
           // the mapping explicit so a new type can't silently no-op.
           if (type === "issue") router.push(`/${wsSlug}/issue/${id}`);
           else if (type === "project") router.push(`/${wsSlug}/project/${id}`);
+          else if (type === "doc") {
+            const webUrl = process.env.EXPO_PUBLIC_WEB_URL?.replace(/\/+$/, "");
+            if (webUrl) {
+              Linking.openURL(`${webUrl}/${wsSlug}/docs/${id}`).catch(() => {});
+            }
+          }
         }
         return;
       }
@@ -180,15 +191,20 @@ export function Markdown({
           return;
         }
       }
-
-      // Other links — http(s), mailto, tel, app-scheme deep links —
+      if (extractOwnApiAttachmentDownloadId(url)) {
+        void openAttachmentUrl(url, {
+          onError: () => Alert.alert(t("attachment.download_failed")),
+        });
+        return;
+      }
+      // Everything else — http(s), mailto, tel, app-scheme deep links —
       // hand off to the system. Linking.openURL throws if no app handles
       // the URL; the catch keeps a stray tap from crashing the screen.
       Linking.openURL(url).catch(() => {
         // Silent: failing loudly is worse than a no-op tap.
       });
     },
-    [wsSlug],
+    [wsSlug, t],
   );
 
   if (segments.length === 0) return null;

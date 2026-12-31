@@ -2,17 +2,16 @@ import { describe, expect, it } from "vitest";
 import { InboxListSchema, InboxUnreadSummarySchema } from "./schemas";
 
 /**
- * Tests for mobile's CLIENT-SIDE parsing of GET /api/inbox.
+ * Tests for mobile's CLIENT-SIDE parsing of GET /api/inbox. These are
+ * hand-written fixtures run against `InboxListSchema`; they pin how this client
+ * reacts to a payload and cannot fail when the Go server starts sending
+ * something new.
  *
- * Scope, stated precisely because the name of this file used to overclaim:
- * these are hand-written fixtures run against `InboxListSchema`. They pin how
- * this client REACTS to a given payload. They cannot fail when the Go server
- * starts sending something new — nothing here executes server code.
- *
- * The server does NOT guarantee string-only `details` (autopilot failure and
- * delegated-retry notices carry numbers), so the client stringifies primitives
- * and drops the rest. Previously one such row failed the array parse and the
- * whole mobile inbox rendered empty (MU-308).
+ * `details` is free-form JSON on the server and some producers write numbers
+ * (children_done stores `total` and `stage` as ints). The endpoint parses an
+ * ARRAY and `listInbox` falls back to `EMPTY_INBOX_LIST` on failure, so a
+ * strict per-value type would blank the entire Inbox for one row. The schema
+ * therefore normalizes values instead of rejecting them.
  */
 describe("inbox list schema", () => {
   it("parses a row shaped like the documented server payload", () => {
@@ -31,7 +30,6 @@ describe("inbox list schema", () => {
       read: false,
       archived: false,
       created_at: "2026-07-30T00:00:00Z",
-      // Every value is a string. A number here drops the whole list.
       details: { from: "in_progress", to: "in_review" },
     };
 
@@ -41,48 +39,71 @@ describe("inbox list schema", () => {
     expect(parsed.success && parsed.data[0]?.details?.to).toBe("in_review");
   });
 
-  it("stringifies non-string details values instead of failing", () => {
+  it("stringifies numeric and boolean details values", () => {
     const row = {
       id: "inbox-2",
       recipient_type: "member",
-      type: "autopilot_high_failure_rate",
-      details: { failed_runs: 3, ratio: 0.5, paused: true, nested: { a: 1 }, none: null },
+      type: "children_done",
+      details: { total: 3, stage: 0, all: true, rule: "child_done" },
     };
 
-    const parsed = InboxListSchema.safeParse([row]);
-    expect(parsed.success).toBe(true);
-    expect(parsed.success && parsed.data[0]?.details).toEqual({
-      failed_runs: "3",
-      ratio: "0.5",
-      paused: "true",
+    const parsed = InboxListSchema.parse([row]);
+    expect(parsed[0]?.details).toEqual({
+      total: "3",
+      stage: "0",
+      all: "true",
+      rule: "child_done",
     });
   });
 
-  it("keeps one row with numeric details from emptying the whole list", () => {
-    const good = {
+  it("drops non-scalar details values instead of failing the row", () => {
+    const row = {
       id: "inbox-3",
+      recipient_type: "member",
+      type: "children_done",
+      details: { total: 2, stages: [{ stage: 1 }], extra: null, nested: { a: "b" } },
+    };
+
+    const parsed = InboxListSchema.parse([row]);
+    expect(parsed[0]?.details).toEqual({ total: "2" });
+  });
+
+  it("reads a non-object details value as null", () => {
+    const parsed = InboxListSchema.parse([
+      { id: "inbox-4", recipient_type: "member", type: "status_changed", details: "oops" },
+      { id: "inbox-5", recipient_type: "member", type: "status_changed" },
+    ]);
+    expect(parsed[0]?.details).toBeNull();
+    expect(parsed[1]?.details).toBeNull();
+  });
+
+  it("keeps every row when one notification has numeric details", () => {
+    // Regression for #11331: a children_done row with a numeric total used to
+    // fail the array parse, and the whole Inbox rendered empty.
+    const good = {
+      id: "inbox-6",
       recipient_type: "member",
       type: "status_changed",
       details: { from: "todo", to: "in_review" },
     };
-    const odd = {
-      id: "inbox-4",
+    const numeric = {
+      id: "inbox-7",
       recipient_type: "member",
-      type: "status_changed",
-      details: { child_count: 3 },
+      type: "children_done",
+      details: { total: 3 },
     };
 
-    const parsed = InboxListSchema.safeParse([good, odd]);
-    expect(parsed.success).toBe(true);
-    expect(parsed.success && parsed.data.length).toBe(2);
+    const parsed = InboxListSchema.parse([good, numeric]);
+    expect(parsed.map((item) => item.id)).toEqual(["inbox-6", "inbox-7"]);
+    expect(parsed[0]?.details?.to).toBe("in_review");
+    expect(parsed[1]?.details?.total).toBe("3");
   });
 
   it("renders an unknown server type instead of dropping the row", () => {
-    // Mirrors the root CLAUDE.md API-compatibility rule and mobile's own
-    // "render every inbox type, never silently drop a category" parity rule: a
+    // Enum-drift compatibility and parity: render every inbox type rather than silently dropping a category — a
     // type this build has never heard of must still parse.
     const future = {
-      id: "inbox-5",
+      id: "inbox-8",
       recipient_type: "member",
       type: "some_future_type",
       details: { anything: "still a string" },

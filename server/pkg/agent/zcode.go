@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // zcodeProtocolErrorSessionUnavailable is the structured error code the
@@ -219,6 +221,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 	// baseline as a second guard.
 	var streamingCurrentTurn atomic.Bool
 	var terminalObserved atomic.Bool
+	var contextCompacted atomic.Bool
 
 	// The turn input is built before the client so the user-echo
 	// discriminator (plan §1.3.1 rule 2) can match it: the backend sends
@@ -274,6 +277,11 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		case "turn.completed", "turn.failed":
 			out := zcodeParseTurnOutcome(ev)
 			if out.terminal {
+				// turn.completed is left alone even when its resultType is an
+				// error (error_max_turns, ...): that turn did reach a model.
+				if ev.Type == "turn.failed" {
+					out.errorText = c.explainFailure(out.errorText)
+				}
 				terminalObserved.Store(true)
 				trySendTerminal(terminalCh, out)
 			}
@@ -308,6 +316,9 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			var p zcodeUpsertedPayload
 			if json.Unmarshal(ev.Payload, &p) != nil {
 				return
+			}
+			if p.Type == "compact_boundary" || len(p.CompactBoundary) > 0 {
+				contextCompacted.Store(true)
 			}
 			if !roleFilter.deliver(p) {
 				b.cfg.Logger.Debug("zcode message.upserted excluded by role discrimination")
@@ -359,8 +370,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		defer func() {
 			stdin.Close()
 			stopProcess()
-			_ = cmd.Wait()
-			releaseProcessGroup(cmd)
+			_ = waitOwnedProcessTree(cmd)
 		}()
 
 		startTime := time.Now()
@@ -386,8 +396,21 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 				return "timeout", fmt.Sprintf("zcode timed out during %s: %v", what, err)
 			default:
-				return "failed", fmt.Sprintf("zcode %s failed: %v", what, err)
+				return "failed", c.explainFailure(fmt.Sprintf("zcode %s failed: %v", what, err))
 			}
+		}
+
+		withStartupStderr := func(msg string) string {
+			// A failed RPC can beat the independent stderr copier to EOF.
+			// Stop the failed process and bound the drain before reading its tail.
+			stopProcess()
+			timer := time.NewTimer(defaultZcodeInterruptGrace)
+			defer timer.Stop()
+			select {
+			case <-stderrDone:
+			case <-timer.C:
+			}
+			return withAgentStderr(msg, "zcode", stderrBuf.Tail())
 		}
 
 		// 1. session/create or session/resume.
@@ -437,7 +460,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				status, msg := classifyStartupFailure(err, "session/resume")
 				resCh <- Result{
 					Status:     status,
-					Error:      withAgentStderr(msg, "zcode", stderrBuf.Tail()),
+					Error:      withStartupStderr(msg),
 					DurationMs: time.Since(startTime).Milliseconds(),
 					SessionID:  opts.ResumeSessionID,
 				}
@@ -497,7 +520,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				status, msg := classifyStartupFailure(err, "session/create")
 				resCh <- Result{
 					Status:     status,
-					Error:      withAgentStderr(msg, "zcode", stderrBuf.Tail()),
+					Error:      withStartupStderr(msg),
 					DurationMs: time.Since(startTime).Milliseconds(),
 				}
 				return
@@ -506,7 +529,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			if sessionID == "" {
 				resCh <- Result{
 					Status:     "failed",
-					Error:      withAgentStderr("zcode session/create returned no sessionId", "zcode", stderrBuf.Tail()),
+					Error:      withStartupStderr("zcode session/create returned no sessionId"),
 					DurationMs: time.Since(startTime).Milliseconds(),
 				}
 				return
@@ -525,7 +548,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			status, msg := classifyStartupFailure(err, "session/subscribe")
 			resCh <- Result{
 				Status:     status,
-				Error:      withAgentStderr(msg, "zcode", stderrBuf.Tail()),
+				Error:      withStartupStderr(msg),
 				DurationMs: time.Since(startTime).Milliseconds(),
 				SessionID:  sessionID,
 			}
@@ -546,7 +569,7 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			status, msg := classifyStartupFailure(err, "session/send")
 			resCh <- Result{
 				Status:     status,
-				Error:      withAgentStderr(msg, "zcode", stderrBuf.Tail()),
+				Error:      withStartupStderr(msg),
 				DurationMs: time.Since(startTime).Milliseconds(),
 				SessionID:  sessionID,
 			}
@@ -623,13 +646,14 @@ func (b *zcodeBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		}
 
 		resCh <- Result{
-			Status:         finalStatus,
-			Output:         finalOutput,
-			Error:          finalError,
-			DurationMs:     duration.Milliseconds(),
-			SessionID:      sessionID,
-			ResumeRejected: resumeRejected,
-			Usage:          usageMap,
+			Status:           finalStatus,
+			Output:           finalOutput,
+			Error:            finalError,
+			DurationMs:       duration.Milliseconds(),
+			SessionID:        sessionID,
+			ResumeRejected:   resumeRejected,
+			ContextCompacted: contextCompacted.Load(),
+			Usage:            usageMap,
 		}
 	}()
 
@@ -653,7 +677,7 @@ func (c *zcodeClient) awaitTurn(runCtx context.Context, terminalCh chan zcodeTur
 	case out := <-terminalCh:
 		return out, false
 	case <-c.processDone:
-		return zcodeTurnOutcome{}, false
+		return zcodeTerminalAtEOF(terminalCh), false
 	case <-runCtx.Done():
 		if !errors.Is(runCtx.Err(), context.Canceled) {
 			return zcodeTurnOutcome{}, false
@@ -669,9 +693,22 @@ func (c *zcodeClient) awaitTurn(runCtx context.Context, terminalCh chan zcodeTur
 		select {
 		case out := <-terminalCh:
 			return out, true
+		case <-c.processDone:
+			return zcodeTerminalAtEOF(terminalCh), true
 		case <-graceTimer.C:
 			return zcodeTurnOutcome{}, true
 		}
+	}
+}
+
+// The stdout reader queues terminal events before signalling EOF. Once the
+// stream has closed, a buffered event is the only possible remaining result.
+func zcodeTerminalAtEOF(terminalCh <-chan zcodeTurnOutcome) zcodeTurnOutcome {
+	select {
+	case out := <-terminalCh:
+		return out
+	default:
+		return zcodeTurnOutcome{}
 	}
 }
 
@@ -900,7 +937,21 @@ type zcodeClient struct {
 	baselineSeq int64
 	baselineSet bool
 
+	// credentialCipherRejected records that this process asked its host to
+	// decrypt the stored account credentials and was told Multica cannot.
+	credentialCipherRejected atomic.Bool
+
 	onEvent func(zcodeSessionEvent)
+}
+
+// explainFailure adds the account sign-in explanation to a failure that
+// followed a rejected credential request. ZCode's own text only says to select
+// a model, and it is localized, so the rejected request is the signal.
+func (c *zcodeClient) explainFailure(msg string) string {
+	if !c.credentialCipherRejected.Load() {
+		return msg
+	}
+	return msg + " [multica] " + taskfailure.ZcodeAccountSignInHint
 }
 
 // eventBaseline returns the seq floor for events this client accepts. Before
@@ -1152,7 +1203,8 @@ func (c *zcodeClient) closeAllPending(err error) {
 //     headless client cannot approve); session/requestRuntimePreferences is
 //     answered with zcodeRuntimePreferencesDefaults (an unanswered request
 //     fails session/create with -32022 after its 15s timeout); every other
-//     method gets -32601.
+//     method gets -32601 and is logged by name only, since its params can
+//     carry credentials.
 //   - {id, result|error}: a response to one of our requests.
 //   - {method, params}: a notification; only session/event is consumed.
 func (c *zcodeClient) handleLine(line string) {
@@ -1179,6 +1231,12 @@ func (c *zcodeClient) handleLine(line string) {
 		case "session/requestRuntimePreferences":
 			c.respond(msg.ID, zcodeRuntimePreferencesDefaults())
 		default:
+			if msg.Method == "interaction/requestCredentialCipher" {
+				c.credentialCipherRejected.Store(true)
+			}
+			if c.cfg.Logger != nil {
+				c.cfg.Logger.Warn("zcode server request rejected as unsupported", "method", msg.Method)
+			}
 			c.respondError(msg.ID, -32601, fmt.Sprintf("method not supported by multica: %s", msg.Method))
 		}
 	case hasID:
